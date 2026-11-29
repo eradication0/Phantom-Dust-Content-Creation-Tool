@@ -26,6 +26,21 @@ files (`stNN.dat` and `stNN.alr`) and can install them for you.
 
 Skill animations/projectiles are planned later.
 
+## What's new in 1.5.0
+
+- **Object Behaviour dropdown**: every game object type (category-type) is listed with a short description, measured
+  in game on a 51-pad debris test map; hover for details. Usable types first, the ones that don't work marked.
+  Types that move their debris instead of their pieces export the `break_` parts as that debris (one body players
+  can stand on); `stay_` parts appear after breaking and stay.
+- **Add at 3D cursor**: Inertia Breakable (pieces fly, 5 s), Fall Down Breakable (pieces fall, 3 s) and Collider
+  Breakable (one walkable body falls, a few seconds) at the top of the list.
+- **Export warnings** for two map problems that stop broken pieces and debris from showing or make them fall through
+  the floor: breakables more than 720 game units from the map centre along X or Z, and collision triangles far away
+  from the rest of the map (shown with their Blender location).
+- The export keeps the game original's OC / OE / OA sections, writes new pieces with value 3 and new debris with
+  root values 0, and no longer turns an imported piece value of 0 into 4. Notes: the project's DEBRIS_BEHAVIOUR doc,
+  tools/debris_test_map.py and tools/debris_diag_map.py.
+
 ## What's new in 1.4.1
 
 - **Shininess** works the other way round: higher = a stronger, wider shine (stored as the game's specular power,

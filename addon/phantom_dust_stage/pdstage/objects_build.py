@@ -27,32 +27,38 @@ from .collision_build import build_block, OBJECT_GRID
 NONE = 0xFFFFFFFF
 
 # Behaviour presets: name -> (category, type, description, states used). From the game's object factory table
-# (0x1402dc4f0): each category/type builds a class made of behaviour parts, read from the classes' names (RTTI):
-# Hit = reacts to attacks, Brk = breakable, Roll = broken pieces become rolling physics bodies, Crm = pieces crumble
-# in place, Tch = breaks on touch, Wall / Ceil(ing) / Jump, NoCam = the camera ignores it. States: I intact,
-# B broken (pieces), D debris.
+# (0x1402dc4f0), measured in game on the debris test map (tools/debris_test_map.py, 2026-11-28; Nui) and checked
+# against the game's own objects (all 19 maps). Each type moves either its Broken pieces or its Debris, never both.
+# States: I intact, B broken (pieces), D debris. New presets go at the END (Blender stores the dropdown by position).
 PRESETS = {
     'SOLID':       (1, 4,  'Never breaks (lamps, signs)', 'I'),
-    'BREAK_SCATTER': (2, 1, 'Breaks; debris flies off (boxes, chairs)', 'ID'),
-    'BREAK_ROLL':  (2, 2,  'Breaks; debris rolls away (cones, barricades)', 'ID'),
-    'CRUMBLE':     (2, 3,  'Pieces collapse where it stood (desks, fences)', 'IBD'),
-    'BREAK_TOUCH': (2, 18, 'Shatters when a player touches it (glass)', 'IBD'),
-    'WALL':        (2, 7,  'Wall; pieces topple over', 'IB'),
-    'WALL_CRUMBLE': (2, 8, 'Wall; pieces collapse in place', 'IB'),
-    'CEILING':     (2, 12, 'Hangs overhead; falls when hit', 'IB'),
-    'PILLAR':      (2, 48, 'Pillar; pieces collapse in place', 'IB'),
+    'BREAK_SCATTER': (2, 1, 'break_ parts launched as one body, fade in 1-3 s (handrails, walls)', 'IBD'),
+    'BREAK_ROLL':  (2, 2,  'As Debris Flies Off, but attacks pass through it (cones, barricades)', 'IBD'),
+    'CRUMBLE':     (2, 3,  'Pieces fly along the hit, gone in under 1 s (walls)', 'IB'),
+    'BREAK_TOUCH': (2, 18, 'Pieces fly along the hit, roll, fade after about 5 s (chairs, glass)', 'IB'),
+    'WALL':        (2, 7,  'Breaks and vanishes: nothing is left', 'I'),
+    'WALL_CRUMBLE': (2, 8, 'Pieces fly along the hit, gone after about 1 s (handrails)', 'IB'),
+    'CEILING':     (2, 12, 'break_ parts launched as one body, gone after about 3 s', 'IBD'),
+    'PILLAR':      (2, 48, 'Pieces fly along the hit, fade after 2-3 s (pillars, signs)', 'IB'),
     'JUMP_PAD':    (4, 16, 'Launches players into the air', 'I'),
     # The game's own special breakables (type numbers past 20)
     'BREAK_SOLID': (1, 15, 'Breaks, but its pieces never move (car)', 'IB'),
-    'BRIDGE_SECTION': (2, 4, 'Only some hits break it; pieces roll', 'IBD'),
-    'TOUCH_ROLL':  (2, 17, 'Breaks when touched; debris rolls (gift box)', 'ID'),
-    'COLLAPSING_FLOOR': (2, 23, 'Floor or bridge; pieces fall away', 'IB'),
-    'SUPPORT_PILLAR': (2, 28, 'Breaks when what rests on it breaks', 'IB'),
-    'FALLING_SIGN': (2, 53, 'Attacks don\'t break it; falls by itself', 'IBD'),
-    'EVENT_PROP':  (2, 54, 'Moved by the map, can\'t be broken', 'I'),
-    'FALLING_BRIDGE': (2, 58, 'Falls, then collapses', 'IB'),
-    'RUBBLE':      (2, 74, 'Breaks; debris flies off (rubble)', 'ID'),
+    'BRIDGE_SECTION': (2, 4, 'Normal attacks don\'t break it (Light Palace bridges)', 'IBD'),
+    'TOUCH_ROLL':  (2, 17, 'break_ parts appear as a platform (gift box)', 'IBD'),
+    'COLLAPSING_FLOOR': (2, 23, 'Pieces fall straight down, fade after about 3 s (floors)', 'IB'),
+    'SUPPORT_PILLAR': (2, 28, 'Pieces fly along the hit, fade after 2-3 s (bridge pillars)', 'IB'),
+    'FALLING_SIGN': (2, 53, 'Bobs up and down; pieces fall and hurt, gone after 1 s', 'IBD'),
+    'EVENT_PROP':  (2, 54, 'Bobs up and down, can\'t be broken', 'I'),
+    'FALLING_BRIDGE': (2, 58, 'Falls by itself when the map starts', 'IB'),
+    'RUBBLE':      (2, 74, 'Edgar\'s Dream rubble: was invisible in the test', 'IBD'),
     'GAME':        (None, None, 'Kept as the imported map had it', 'IBD'),
+    # found with the debris test map
+    'CEILING_FALL': (2, 13, 'Pieces fall straight down, fade after about 3 s', 'IB'),
+    'DEBRIS_FLASH': (2, 22, 'break_ parts gone in under 1 s; stay_ parts float', 'IBD'),
+    'DEBRIS_SHORT': (2, 27, 'break_ parts show 1-2 s and fade', 'IBD'),
+    'DEBRIS_FALLS': (2, 29, 'break_ parts fall down, stay a few seconds', 'IBD'),
+    'DEBRIS_GENTLE': (2, 47, 'break_ parts launched gently; stay_ parts float', 'IBD'),
+    'BOB_DEBRIS':  (2, 52, 'Bobs up and down; breaks as Debris Flies Off', 'IBD'),
 }
 
 # Object sounds (header 0xF8 entries): the values the game's own objects use, with what uses them
@@ -80,56 +86,149 @@ PIECE_SOUNDS = [         # [2]: its loose pieces hitting things
 # Types whose class moves the object by its own animation (Mvan): without one the game crashes on load
 NEEDS_ANIMATION = {(2, 6), (2, 26)}
 
+# Types that move their Debris model, not their Broken pieces (debris test map): the export writes the break_ parts as
+# the Debris (one physics body, collision from its mesh) and keeps only the stay_ parts in the Broken model
+DEBRIS_MOVES = {(2, 1), (2, 2), (2, 12), (2, 17), (2, 22), (2, 27), (2, 29), (2, 47), (2, 52), (2, 74)}
+
 # Short names for the dropdown and for imported collections: what the object does
 LABELS = {
-    'SOLID': 'Unbreakable', 'BREAK_SCATTER': 'Debris Flies Off', 'BREAK_ROLL': 'Debris Rolls Away',
-    'CRUMBLE': 'Collapse in Place', 'BREAK_TOUCH': 'Shatter on Touch', 'WALL': 'Wall, Topples',
-    'WALL_CRUMBLE': 'Wall, Collapses', 'CEILING': 'Falls from Ceiling', 'PILLAR': 'Pillar, Collapses',
-    'JUMP_PAD': 'Jump Pad', 'BREAK_SOLID': 'Breaks, Stays Put', 'BRIDGE_SECTION': 'Breaks from Some Hits',
-    'TOUCH_ROLL': 'Breaks on Touch, Rolls', 'COLLAPSING_FLOOR': 'Floor Falls Away',
-    'SUPPORT_PILLAR': 'Breaks with Load Above', 'FALLING_SIGN': 'Falls by Itself', 'EVENT_PROP': 'Moved by Map',
-    'FALLING_BRIDGE': 'Falls, then Collapses', 'RUBBLE': 'Rubble, Flies Off', 'GAME': 'Other Game Type',
+    'SOLID': 'Unbreakable', 'BREAK_SCATTER': 'Debris Flies Off (1-3 s)', 'BREAK_ROLL': 'Debris Flies, Shots Pass',
+    'CRUMBLE': 'Pieces Fly (under 1 s)', 'BREAK_TOUCH': 'Pieces Fly (5 s)', 'WALL': 'Vanishes When Broken',
+    'WALL_CRUMBLE': 'Pieces Fly (1 s)', 'CEILING': 'Debris Only (3 s)', 'PILLAR': 'Pieces Fly (2-3 s)',
+    'JUMP_PAD': 'Jump Pad', 'BREAK_SOLID': 'Breaks, Stays Put', 'BRIDGE_SECTION': 'Unbreakable Bridge',
+    'TOUCH_ROLL': 'Pieces Stay, Debris Platform', 'COLLAPSING_FLOOR': 'Pieces Fall (3 s)',
+    'SUPPORT_PILLAR': 'Pieces Fly (2-3 s), Pillar', 'FALLING_SIGN': 'Bobs, Pieces Fall (1 s)',
+    'EVENT_PROP': 'Bobs, Unbreakable', 'FALLING_BRIDGE': 'Falls by Itself', 'RUBBLE': 'Rubble (Not Working)',
+    'GAME': 'Other Game Type',
+    'CEILING_FALL': 'Pieces Fall (3 s), Ceiling', 'DEBRIS_FLASH': 'Debris Flash (under 1 s)',
+    'DEBRIS_SHORT': 'Debris Short (1-2 s)', 'DEBRIS_FALLS': 'Debris Falls Down', 'DEBRIS_GENTLE': 'Debris Gentle',
+    'BOB_DEBRIS': 'Bobs, Debris Flies Off',
 }
 
-# What each behaviour does, for the Collection panel (lines). "Pieces" = the Broken child collection, "debris" =
-# the Debris child collection, both optional.
+# What each behaviour does, for the Collection panel (lines). "Pieces" = the Broken child collection / break_ parts,
+# "Debris" = the Debris child collection / debris_ parts. Measured on the debris test map.
+_DEBRIS_NOTE = ('The break_ parts move together as one body players', 'can stand on; stay_ parts appear and stay.')
+_DEBRIS_TYPE = _DEBRIS_NOTE
+_PIECES_TYPE = ('Each break_ part flies as its own piece; stay_', 'parts stay where they are.')
 HELP = {
     'SOLID': ('Never breaks. It blocks players and attacks like a', 'piece of the map; the camera passes through it.',
               'The game uses it for lamps and signs.'),
-    'BREAK_SCATTER': ('Takes "Hits to break" hits, then breaks: the Debris', 'model is launched in the direction of the hit and',
-                      'bounces and rolls along the floor (it can hurt', 'players it hits). Boxes, chairs, handrails.', 'Resting on another object: it falls when that one', 'breaks (the game checks straight down).'),
-    'BREAK_ROLL': ('Same game behaviour family as Break Scatter (debris', 'launched and rolling); the game uses it for cones',
-                   'and barricades. How the two differ in play is not', 'measured yet: try both.', 'Resting on another object: it falls when that one', 'breaks (the game checks straight down).'),
-    'CRUMBLE': ('Takes "Hits to break" hits, then turns into its Broken', 'pieces, which collapse where it stood instead of',
-                'flying away; the Debris model is what is left over.', 'Desks, benches, fences.', 'Resting on another object: it falls when that one', 'breaks (the game checks straight down).'),
-    'BREAK_TOUCH': ('Shatters the moment a player runs into it, no hits', 'needed; the pieces collapse in place.',
-                    'The game uses it for glass railings.'),
-    'WALL': ('A wall that blocks like the map until it breaks;', 'then its Broken pieces topple over and roll.'),
-    'WALL_CRUMBLE': ('A wall that blocks like the map until it breaks;', 'then its Broken pieces collapse straight down.'),
-    'CEILING': ('Hangs overhead. When hit it falls down, and its', 'Broken pieces roll where they land (they can hurt',
-                'players: Debris damage).'),
-    'PILLAR': ('A pillar: after its hits it breaks into its Broken', 'pieces, which collapse in place.'),
+    'BREAK_SCATTER': ('Breaks after "Hits to break": the break_ parts are',
+                      'launched up / along the hit and fade in 1-3 s.') + _DEBRIS_TYPE +
+                     ('The game\'s most used type (handrails, walls, signs).',),
+    'BREAK_ROLL': ('As Debris Flies Off, but attacks fly through it (it', 'still breaks) and players don\'t collide with it.')
+                  + _DEBRIS_TYPE + ('Cones, barricades.',),
+    'CRUMBLE': ('Breaks after "Hits to break": the pieces fly along', 'the hit and are gone in under 1 s (no fade).')
+               + _PIECES_TYPE + ('Walls (one stay_ stump).',),
+    'BREAK_TOUCH': ('Pieces fly along the hit, roll a little and fade', 'after about 5 s.') + _PIECES_TYPE +
+                   ('Walking into it did not break it in the test.', 'Chairs, glass railings.'),
+    'WALL': ('Breaks and disappears: nothing is left. It sits a', 'bit higher than placed.'),
+    'WALL_CRUMBLE': ('Pieces fly along the hit, gone after about 1 s', '(no fade).') + _PIECES_TYPE +
+                    ('Lost Palace handrails.',),
+    'CEILING': ('The break_ parts are launched, gone after about', '3 s; stay_ parts do not appear.') + _DEBRIS_NOTE,
+    'PILLAR': ('Pieces fly along the hit (a bit less), fade after', '2-3 s.') + _PIECES_TYPE + ('Pillars, signs.',),
     'BREAK_SOLID': ('Takes "Hits to break" hits, then swaps to its Broken', 'model. Its pieces stay where they are (no physics);',
                     'the game uses it for the car on Spiral Highway.'),
-    'BRIDGE_SECTION': ('A big section (Light Palace bridges X/Y): only', 'some hits break it (the game checks the hit first),',
-                       'then its pieces roll. Pieces named stay_ stay put.'),
-    'TOUCH_ROLL': ('Breaks the moment a player touches it; the Debris', 'model rolls away. Light Palace gift box.'),
-    'COLLAPSING_FLOOR': ('A walkway that breaks under attacks: the break_', 'pieces fall away as physics debris, stay_ pieces',
-                         'remain standing (Lost Palace bridges A/B/C).'),
-    'SUPPORT_PILLAR': ('A pillar holding something up (Lost Palace bridge', 'pillars): it breaks when the object resting on',
-                       'it breaks. The game checks straight up from its', 'collider: the other object\'s collider has to',
-                       'touch it (within 1 game unit). Then its break_', 'pieces fall, stay_ pieces (the base) remain.'),
-    'FALLING_SIGN': ('Attacks don\'t break it: the game drops and breaks', 'it by itself (Dawn City\'s flying sign). Its',
-                     'pieces crumble where they land.'),
-    'EVENT_PROP': ('Not breakable: the map moves it (Dawn City rubble,', 'signs and track). Only its model and collider',
-                   'are exported; how it moves is not decoded yet.'),
-    'FALLING_BRIDGE': ('After its hits it falls and crumbles into its', 'pieces (Sein\'s bridges and floors).'),
-    'RUBBLE': ('Like Break Scatter: after its hits the debris flies', 'off and rolls (Edgar\'s Dream rubble).'),
+    'BRIDGE_SECTION': ('Normal attacks did not break it in the test. Light', 'Palace bridges X/Y (broken by the map).'),
+    'TOUCH_ROLL': ('The break_ parts appear as a platform players can', 'stand on. Walking into it did not break it in the',
+                   'test. Light Palace gift box.') + _DEBRIS_NOTE,
+    'COLLAPSING_FLOOR': ('Pieces fall straight down (no push from the hit),', 'fade after about 3 s.') + _PIECES_TYPE +
+                        ('Lost Palace and Sein floors.',),
+    'SUPPORT_PILLAR': ('Pieces fly along the hit, fade after 2-3 s.',) + _PIECES_TYPE +
+                      ('Lost Palace bridge pillars (stay_ base).',),
+    'FALLING_SIGN': ('Bobs up and down slowly. When hit its pieces fall', 'and can hurt players, gone after about 1 s.',
+                     'Dawn City\'s flying sign.'),
+    'EVENT_PROP': ('Bobs up and down, can\'t be broken (Dawn City rubble,', 'signs and track).'),
+    'FALLING_BRIDGE': ('Falls down by itself as soon as the map starts', '(Sein\'s bridges and floors).'),
+    'RUBBLE': ('Was invisible in the test (Edgar\'s Dream rubble).',),
     'GAME': ('One of the game\'s own object types, kept as the', 'imported map had it (category / type below).',
              'Its exact behaviour isn\'t named yet; the game picks it', 'from the factory table (FORMATS.md).'),
     'JUMP_PAD': ('Not breakable. Players who touch its collider are', 'launched up by "Jump power". The game\'s own pads are',
                  'invisible: the collider is the trigger, a model is', 'only decoration.'),
+    'CEILING_FALL': ('Pieces fall straight down (no push from the hit),', 'fade after about 3 s.') + _PIECES_TYPE,
+    'DEBRIS_FLASH': ('The break_ parts appear and are gone in under 1 s', '(no fade); stay_ parts float in the air forever.') + _DEBRIS_NOTE,
+    'DEBRIS_SHORT': ('The break_ parts show 1-2 s, then fade.',) + _DEBRIS_NOTE,
+    'DEBRIS_FALLS': ('The break_ parts fall down, stay a few seconds,', 'then fade.') + _DEBRIS_NOTE,
+    'DEBRIS_GENTLE': ('The break_ parts are launched gently and fade fast;', 'stay_ parts float in the air forever.') + _DEBRIS_NOTE,
+    'BOB_DEBRIS': ('Bobs up and down slowly. Breaks as Debris Flies Off:', 'the break_ parts are launched, fade after about',
+                   '1 s.') + _DEBRIS_NOTE,
 }
+
+
+# What each category-type does, measured in game (debris test map, 2026-11-28; tools/debris_test_map.py) and checked
+# against the game's own objects (all 19 maps). Every type moves one kind of part only:
+#   collider breakable off: the break_ parts are the Broken model's pieces (physics, no collision);
+#   collider breakable on:  the break_ parts are the Debris model (one physics body players can walk on), and the
+#                           stay_ parts (Broken model) appear and stay.
+# "inertial" = launched along the hit; "fall down" = drops straight down. (category, type): (name, lines, usable)
+TYPES = {
+    (1, 4): ('Unbreakable', ('Never breaks. Lamps, signs.',), True),
+    (1, 15): ('Breaks, pieces stay', ('Breaks into its stay_ pieces. The car on Spiral', 'Highway.'), True),
+    (4, 16): ('Jump pad', ('Launches players who touch its collider.',), True),
+    (2, 1): ('Collider breakable, inertial', ('break_ launched up / along the hit, walkable, fades',
+                                             'in 1-3 s; stay_ stay forever. The game\'s most used',
+                                             'type (handrails, walls, signs).'), True),
+    (2, 2): ('As 2-1, shots pass through', ('As 2-1, but attacks fly through it (it still breaks)',
+                                           'and players don\'t collide. Cones, barricades.'), True),
+    (2, 3): ('Inertial, under 1 s', ('break_ launched along the hit, gone in under 1 s', '(no fade). Walls (one stay_ stump).'), True),
+    (2, 4): ('Unbreakable (bridge)', ('Normal attacks don\'t break it. Light Palace bridges.',), False),
+    (2, 5): ('No player collision', ('Attacks hit it, players walk through. Sits a bit', 'higher. Did not break in the test.'), False),
+    (2, 6): ('Moves by animation', ('Plays its animation once hit (container). Needs an', 'animation, else the game crashes.'), True),
+    (2, 7): ('Breaks, leaves nothing', ('Breaks and disappears: nothing is left.', 'Sits a bit higher.'), True),
+    (2, 8): ('Inertial, about 1 s', ('break_ launched along the hit, gone after about 1 s', '(no fade). Lost Palace handrails.'), True),
+    (2, 12): ('Collider breakable, about 3 s', ('break_ launched, walkable, gone after about 3 s;', 'stay_ do not appear.'), True),
+    (2, 13): ('Fall down, about 3 s', ('break_ fall straight down (no push from the hit),', 'fade after about 3 s.'), True),
+    (2, 17): ('Collider breakable', ('stay_ stay forever; break_ appears, walkable.', 'Gift box (touch).'), True),
+    (2, 18): ('Inertial, about 5 s', ('break_ launched along the hit, roll a little, fade', 'after about 5 s. Chairs, gift box, glass (touch).'), True),
+    (2, 22): ('Collider breakable, under 1 s', ('break_ appears, walkable, gone in under 1 s (no', 'fade); stay_ float in the air forever.'), True),
+    (2, 23): ('Fall down, about 3 s', ('break_ fall straight down, fade after about 3 s.', 'Lost Palace and Sein floors.'), True),
+    (2, 26): ('Moves by animation', ('Plays its animation once hit (Spiral Highway iron', 'road). Needs an animation.'), True),
+    (2, 27): ('Collider breakable, 1-2 s', ('break_ shows 1-2 s, walkable, fades; stay_ stay', 'forever.'), True),
+    (2, 28): ('Inertial, 2-3 s', ('break_ launched along the hit, fade after 2-3 s.', 'Support pillars (stay_ base).'), True),
+    (2, 29): ('Collider breakable, fall down', ('break_ falls down, walkable, stays a few seconds,', 'fades; stay_ stay forever.'), True),
+    (2, 30): ('Inertial, about 5 s', ('As 2-18: break_ launched, roll a little, fade after', 'about 5 s.'), True),
+    (2, 37): ('Not usable (no collision)', ('No collision, attacks pass through, never breaks.',), False),
+    (2, 38): ('Not usable (no collision)', ('No collision, attacks pass through, never breaks.',), False),
+    (2, 42): ('Unbreakable', ('Solid, did not break in the test.',), False),
+    (2, 43): ('Unbreakable', ('Solid, did not break in the test.',), False),
+    (2, 47): ('Collider breakable, fades', ('break_ launched gently, walkable, fades fast; stay_', 'float in the air forever.'), True),
+    (2, 48): ('Inertial, 2-3 s', ('break_ launched along the hit (a bit less), fade', 'after 2-3 s. Pillars, signs.'), True),
+    (2, 52): ('Bobs; collider breakable', ('Bobs up and down slowly. Breaks as 2-1: break_', 'launched, walkable, fades after about 1 s.'), True),
+    (2, 53): ('Bobs; fall down, 1 s', ('Bobs up and down. break_ fall down and can hurt,', 'gone after about 1 s. Dawn City flying sign.'), True),
+    (2, 54): ('Bobs, unbreakable', ('Bobs up and down faster, never breaks. Dawn City', 'signs and rubble.'), True),
+    (2, 57): ('Falls at map start', ('Falls down as soon as the map starts.',), False),
+    (2, 58): ('Falls, then collapses', ('Falls by itself (Sein bridges and floors).',), False),
+    (2, 74): ('Rubble (untested setup)', ('Invisible in the test. The game\'s rubble is', 'collider breakable (value 2, damage 2).'), False),
+}
+for _t in range(65, 69):
+    TYPES[(2, _t)] = ('Unbreakable (ruin)', ('Unbreakable; Edgar\'s Dream ruin part, needs that', 'map\'s setup.'), False)
+for _t in range(69, 73):
+    TYPES[(2, _t)] = ('Not usable (invisible)', ('Invisible, its model copied up a vertical line.',), False)
+TYPES[(2, 73)] = TYPES[(2, 75)] = ('Not usable (invisible)', ('Invisible, no collision.',), False)
+
+# Types whose break_ parts are the Debris model (one physics body players can walk on; stay_ parts stay in the
+# Broken model). In every other breakable type the break_ parts are the Broken model's pieces.
+COLLIDER_BREAKABLE = {(2, 1), (2, 2), (2, 12), (2, 17), (2, 22), (2, 27), (2, 29), (2, 47), (2, 52), (2, 74)}
+
+# The Behaviour dropdown: the usable types first, then the others; "1-4  Unbreakable", its lines as the tooltip
+TYPE_ORDER = sorted(TYPES, key=lambda t: (not TYPES[t][2], t))
+
+
+def collider_breakable(category, typ):
+    """True / False for a known type, None for one never tested."""
+    if (category, typ) not in TYPES:
+        return None
+    return (category, typ) in COLLIDER_BREAKABLE
+
+
+def preset_for(category, typ):
+    """The PRESETS key of a category / type ('GAME' when no preset has it)."""
+    return next((k for k, v in PRESETS.items() if v[0] == category and v[1] == typ), 'GAME')
+
+
+def type_info(category, typ):
+    """(short name, panel lines, usable) of a category / type, or None when it was never tested."""
+    return TYPES.get((category, typ))
 
 
 def _tagged(tag, data):

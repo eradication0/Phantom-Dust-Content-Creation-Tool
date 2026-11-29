@@ -285,13 +285,29 @@ def _object_type(depsgraph, tc, name, insts, sc, scale, textures, stats):
     # = the flying piece can hurt players (the game's pieces use 2-4), marker STAY_MARKER = the piece stays.
     hurt = getattr(tc, 'pd_pieces_hurt', True)
     pieces = [(o, m) for o, m in parts('broken') if o.type == 'MESH']
+    # made in Blender (not imported): the debris root gets (0, 0, 0, 0), the only values it showed with on the debris
+    # test map; 2 in either of its first two values (the game's (2, 2) on cones and rubble) and it never appeared
+    # (st03 tests, 2026-11-29). The damage then goes on the intact root.
+    imported = any(o.get('pd_root_values') for o in insts)
+    # a type that moves its Debris (objects_build.DEBRIS_MOVES): the break_ parts are the Debris, the stay_ parts
+    # stay in the Broken model (an object with its own debris_ parts, e.g. imported, keeps them as they are)
+    routed = []
+    if (category, typ) in objects_build.DEBRIS_MOVES and not any(o.type == 'MESH' for o, _m in parts('debris')):
+        routed = [(o, m) for o, m in pieces if not _is_stay(o)]
+        pieces = [(o, m) for o, m in pieces if _is_stay(o)]
     piece_nodes = []                                         # (piece, node index, matrix written): animations
     if pieces:
         meshes, nodes = [], [dict(flags=0x0000, values=_root_values(insts, 1, (0, 0, 0, 0)))]
         for p, m in pieces:
             k = len(nodes)
             piece_nodes.append((p, k, m))
-            v = (int(p.get('pd_piece_value', 0) or 0) or 4) if hurt else 0     # the game's pieces use 2-4
+            # an imported piece keeps the game's own value (0, 2, 3 or 4); a piece made in Blender gets 3, as on
+            # the debris test map, where every piece moved. With 4 (the game's floors and pillars) nothing moved
+            # on three st03 test crates (2026-11-29)
+            if p.get('pd_piece_value') is not None:
+                v = int(p['pd_piece_value']) if hurt else 0
+            else:
+                v = 3 if hurt else 0
             stay = p.name.lower().startswith('stay_') or (not p.name.lower().startswith('break_') and p.get('pd_stay'))
             own = resolve(to_meshes(mesh_parts(depsgraph, p, m, scale, textures, stats), node=k))
             nodes.append(dict(flags=0x0004, parent=0, values=(v, 0, 0, 0), box=_mass_box(own, p),
@@ -309,7 +325,7 @@ def _object_type(depsgraph, tc, name, insts, sc, scale, textures, stats):
                                                        size @ c.matrix_world, scale, textures, stats)), node=node_c))
         if meshes:
             models[1] = dict(meshes=meshes, nodes=nodes)
-    debris = [(o, m) for o, m in parts('debris') if o.type == 'MESH']
+    debris = [(o, m) for o, m in parts('debris') if o.type == 'MESH'] + routed
     if debris:
         dparts, meshes = {}, []
         for p, m in debris:
@@ -321,17 +337,28 @@ def _object_type(depsgraph, tc, name, insts, sc, scale, textures, stats):
         visible = resolve(to_meshes(dparts))
         meshes = visible + meshes
         if meshes:
-            stays = getattr(tc, 'pd_debris_stays', False)
+            # debris root value: the imported object's own; else 0, the value that shows the debris (2 never showed
+            # it: debris test map and st03, 2026-11-29)
             models[2] = dict(meshes=meshes, nodes=[dict(flags=0x0004, box=_mass_box(visible or meshes, debris[0][0]),
-                                                        values=_root_values(insts, 2, (0 if stays else
-                                                                                       _debris_goes(insts), damage, 0, 0)))])
+                                                        values=_root_values(insts, 2, (_debris_value(insts),
+                                                                                       damage if imported else 0,
+                                                                                       0, 0)))])
             if len(meshes) > len(visible):
                 models[2]['nodes'].append(dict(flags=0x0004, parent=0))
 
+    if models[2] is not None and models[1] is None and models[0] is not None and not imported:
+        # the game launches the Debris when the object swaps to its Broken model: without one nothing came out
+        # (st03 tests, 2026-11-29; the debris test map's crates all had one). An invisible stand-in: one
+        # zero-area triangle on the root
+        m0 = models[0]['meshes'][0]
+        v = m0['verts'][0]
+        models[1] = dict(meshes=[dict(verts=[v, v, v], tris=[(0, 1, 2)], material=m0['material'], node=0)],
+                         nodes=[dict(flags=0x0000, values=(0, 0, 0, 0))])
     if models[0] is not None:                               # damage on the intact root when there is no debris
+        on_intact = models[2] is None or not imported
         models[0]['nodes'][0]['values'] = _root_values(
-            insts, 0, (0, damage if models[2] is None else 0, hits if hits > 1 else 0, 0),
-            known=(1, 2) if models[2] is None else (2,))
+            insts, 0, (0, damage if on_intact else 0, hits if hits > 1 else 0, 0),
+            known=(1, 2) if on_intact else (2,))
 
     if no_model:                                            # the mesh itself, plus colliders of other kinds
         collision = _collider_tris(depsgraph, [(insts[0], size)] + parts('collider'), scale, surface)
@@ -352,6 +379,8 @@ def _object_type(depsgraph, tc, name, insts, sc, scale, textures, stats):
         collisions[1] = None
     if models[2] is None:
         collisions[2] = None
+    elif routed and collisions[2] is None:                  # break_ parts as the Debris: players stand on it
+        collisions[2] = _collider_tris(depsgraph, routed, scale, surface) or None
 
     # the object's own effects (dust when it breaks...), kept from an imported map: only valid in that map
     effects = None
@@ -388,15 +417,19 @@ def _object_type(depsgraph, tc, name, insts, sc, scale, textures, stats):
                 sounds=sounds, category=category, type=typ, placements=placements, preset=preset)
 
 
-def _debris_goes(insts):
-    """Debris root value 0 when the debris does not stay: the imported object's own (2 or 3 in the game's files),
-    else 2."""
+def _is_stay(p):
+    """A stay_ piece (or one marked to stay)."""
+    n = p.name.lower()
+    return n.startswith('stay_') or (not n.startswith('break_') and bool(p.get('pd_stay')))
+
+
+def _debris_value(insts):
+    """Debris root value 1: the imported object's own (0, 2 or 3 in the game's files), else 0 (the debris shows)."""
     src = next((o for o in insts if o.get('pd_root_values')), None)
     try:
-        v = int(round(float(src['pd_root_values'][2][0]))) if src is not None else 0
+        return int(round(float(src['pd_root_values'][2][0]))) if src is not None else 0
     except (IndexError, TypeError, ValueError):
-        v = 0
-    return v if v > 0 else 2
+        return 0
 
 
 def _mass_box(meshes, ob):

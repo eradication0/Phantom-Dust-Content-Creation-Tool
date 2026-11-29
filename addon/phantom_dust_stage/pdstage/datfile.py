@@ -20,8 +20,8 @@ H_OBJECTS = 0x90
 H_OBJECT_COUNT = 0x60
 # offset words: placement lists (0x04..0x2C), names (0x5C), then 0x64..0x134
 OFFSET_WORDS = [0x04 + 4 * i for i in range(11)] + [0x5C] + list(range(0x64, 0x138, 4))
-# 0x64..0x84 point at the OC / OE / OA sections, but no reader goes through them (the object definitions do):
-# they do not keep a section alive, and are cleared when theirs is removed
+# 0x64..0x84 point at the OC / OE / OA sections. The game needs them for broken pieces and debris to show (see
+# compact); they are only cleared when their section is removed
 TAG_WORDS = set(range(0x64, 0x88, 4))
 _LEAD_TAG = re.compile(rb'(?:NM|OC|OE|OA|OB|OS|PS)0[0-9/]')
 
@@ -90,16 +90,18 @@ def compact(new, old_spans):
     was made from (`old_spans`, from spans() of that file) that no offset uses any more. Returns (bytes, bytes
     removed)."""
     b = bytearray(new)
-    # the OC / OE / OA tag words keep their (often empty) sections while the file's own object definitions are in
-    # use; once the definitions were written new, those sections go with them
-    objects_new = getattr(old_spans, 'objects', NONE) != NONE and _u32(b, H_OBJECTS) != old_spans.objects
-    live = {v for _p, v in refs(b, with_tags=not objects_new)}
+    # the OC / OE / OA sections always stay: without them the game breaks objects but their pieces and debris never
+    # appear (st03 exports, 2026-11-29: every breakable broke into nothing; the same objects in a file that kept
+    # them all worked, tools/debris_diag_map.py)
+    live = {v for _p, v in refs(b, with_tags=True)}
     cuts = []                                           # worked out on the unmodified bytes, merged
     for s, e in sorted(old_spans):
         if any(s <= v < e for v in live):
             continue
         # a section's leading tag goes with it; the next section's tag (the span's last 4 bytes) stays
-        c0, c1 = s - _lead(b, s), (e - _lead(b, e) if e < len(b) else e)
+        # (unless an OC / OE / OA word points at that tag: an empty section, kept as the game's file has it)
+        c0 = s if (s - 4) in live else s - _lead(b, s)
+        c1 = e - _lead(b, e) if e < len(b) else e
         if c1 <= c0:
             continue
         if cuts and c0 <= cuts[-1][1]:

@@ -73,9 +73,11 @@ def label_atlas(values, cols, rows, size=512, tested=(), start=False):
     return size, size, levels, im
 
 
-def build(base_dat, base_alr, values, tested=(), start_strip=False, edge=EDGE):
+def build(base_dat, base_alr, values, tested=(), start_strip=False, edge=EDGE, floor_y=0.0):
     """start_strip: players spawn on a separate plain strip (surface 08) in front of the pads instead of on them
-    (safer when some pads may be fall-out surfaces)."""
+    (safer when some pads may be fall-out surfaces). floor_y: the floor's height in game units (well above
+    y = 0, where players fall out, for tests where things land on the floor)."""
+    Y = float(floor_y)
     cols = COLS
     rows = (len(values) + (1 if start_strip else 0) + cols - 1) // cols
     w, h, levels, preview = label_atlas(values, cols, rows, tested=tested, start=start_strip)
@@ -92,8 +94,8 @@ def build(base_dat, base_alr, values, tested=(), start_strip=False, edge=EDGE):
         v0, v1 = r / rows, (r + 1) / rows                         # texture v runs down = towards -z
         k = len(verts)
         # corners: near-left, far-left, far-right, near-right (left = -x when facing +z)
-        verts += [((xa, 0.0, za), up, (u0, v1)), ((xa, 0.0, zb), up, (u0, v0)),
-                  ((xb, 0.0, zb), up, (u1, v0)), ((xb, 0.0, za), up, (u1, v1))]
+        verts += [((xa, Y, za), up, (u0, v1)), ((xa, Y, zb), up, (u0, v0)),
+                  ((xb, Y, zb), up, (u1, v0)), ((xb, Y, za), up, (u1, v1))]
         # winding: (b - a) x (c - a) points up (+y), as in the game's own floors
         tris += [(k, k + 1, k + 3), (k + 1, k + 2, k + 3)]
         p = [q[0] for q in verts[k:k + 4]]
@@ -107,16 +109,16 @@ def build(base_dat, base_alr, values, tested=(), start_strip=False, edge=EDGE):
             fxa, fxb = x0 + c * PAD, x0 + (c + 1) * PAD
             fza, fzb = z_far - (r + 1) * PAD, z_far - r * PAD
             k = len(verts)
-            verts += [((fxa, 0.0, fza), up, (u0, v1)), ((fxa, 0.0, fzb), up, (u0, v0)),
-                      ((fxb, 0.0, fzb), up, (u1, v0)), ((fxb, 0.0, fza), up, (u1, v1))]
+            verts += [((fxa, Y, fza), up, (u0, v1)), ((fxa, Y, fzb), up, (u0, v0)),
+                      ((fxb, Y, fzb), up, (u1, v0)), ((fxb, Y, fza), up, (u1, v1))]
             tris += [(k, k + 1, k + 3), (k + 1, k + 2, k + 3)]
             q = [x[0] for x in verts[k:k + 4]]
             col_tris += [(q[0], q[1], q[3], 0x08), (q[1], q[2], q[3], 0x08)]
         za, zb = -z_far - PAD, -z_far
         xa, xb = x0, -x0
         k = len(verts)
-        verts += [((xa, 0.0, za), up, (u0, v1)), ((xa, 0.0, zb), up, (u0, v0)),
-                  ((xb, 0.0, zb), up, (u1, v0)), ((xb, 0.0, za), up, (u1, v1))]
+        verts += [((xa, Y, za), up, (u0, v1)), ((xa, Y, zb), up, (u0, v0)),
+                  ((xb, Y, zb), up, (u1, v0)), ((xb, Y, za), up, (u1, v1))]
         tris += [(k, k + 1, k + 3), (k + 1, k + 2, k + 3)]
         p = [q[0] for q in verts[k:k + 4]]
         col_tris += [(p[0], p[1], p[3], 0x08), (p[1], p[2], p[3], 0x08)]
@@ -124,8 +126,8 @@ def build(base_dat, base_alr, values, tested=(), start_strip=False, edge=EDGE):
     xa, xb, za, zb = x0, -x0, -z_far - (PAD if start_strip else 0.0), z_far
     corners = [(xa, za), (xa, zb), (xb, zb), (xb, za)]
     for (ax, az), (bx, bz) in zip(corners, corners[1:] + corners[:1]):
-        a0, a1 = (ax, 0.0, az), (ax, WALL_H, az)
-        b0, b1 = (bx, 0.0, bz), (bx, WALL_H, bz)
+        a0, a1 = (ax, Y, az), (ax, Y + WALL_H, az)
+        b0, b1 = (bx, Y, bz), (bx, Y + WALL_H, bz)
         for t in ((a0, a1, b0), (a1, b1, b0)):
             n = _normal(*t)
             zc = (za + zb) / 2
@@ -152,8 +154,8 @@ def build(base_dat, base_alr, values, tested=(), start_strip=False, edge=EDGE):
         for i, s in enumerate(layout):
             x = x0 + cols * PAD * (i + 0.5) / n                 # spread along the near row
             z = -z_far - PAD / 2 if start_strip else -z_far + PAD / 2
-            s.pos, s.yaw = (x, 0.0, z), 0.0
-            s.orbs = [(x - 40.0, 0.0, z + 60.0), (x, 0.0, z + 80.0), (x + 40.0, 0.0, z + 60.0)]
+            s.pos, s.yaw = (x, Y, z), 0.0
+            s.orbs = [(x - 40.0, Y, z + 60.0), (x, Y, z + 80.0), (x + 40.0, Y, z + 60.0)]
             dat.write_spawn(d, s)
     return bytes(d), new_alr, stats, preview
 

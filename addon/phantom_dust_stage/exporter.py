@@ -915,6 +915,66 @@ def _patch_moved_meshes(context, base, scale, was, dg, slots):
 KEPT_OBJECTS = False     # True after export_models kept the game original's objects (export_scene then keeps them too)
 MOVED_PLACEMENTS = None  # [(offset in the .dat, placement)] when only placements of kept objects moved
 ADDED_TYPES = None       # edited object types added to the kept ones: dict(objects, types, of_placement)
+# Breakable objects farther than this from the map centre along X or Z (game units) break, but their pieces and
+# debris never appear: st03 test, crates of type 2-18 at x = -560 ... -860: -710 worked, -760 did not (2026-11-29).
+# All 19 game maps keep their objects within about 450.
+BREAK_LIMIT = 720
+
+
+def stray_collision(tris, margin=600.0, least=4):
+    """Centres of collision triangles far outside the bulk of the map (2nd-98th percentile of the triangle centres
+    on each axis, widened by `margin` game units or half its size), when there are at least `least` of them. One stray cube 360 m below a map stretched
+    its collision area and made broken pieces fall through the floor in parts of the map (st03, 2026-11-29)."""
+    cs = [tuple(sum(t[i][k] for i in range(3)) / 3 for k in range(3)) for t in tris]
+    if len(cs) < 20:
+        return []
+    lo, hi = [], []
+    for k in range(3):
+        v = sorted(c[k] for c in cs)
+        a, b = v[int(len(v) * 0.02)], v[int(len(v) * 0.98) - 1]
+        w = max(margin, (b - a) * 0.5)
+        lo.append(a - w)
+        hi.append(b + w)
+    out = [c for c in cs if any(c[k] < lo[k] or c[k] > hi[k] for k in range(3))]
+    groups = []                                         # one centre per cluster (within 50 units)
+    for c in out:
+        if not any(sum((c[k] - g[k]) ** 2 for k in range(3)) < 2500 for g in groups):
+            groups.append(c)
+    return groups if len(out) >= least else []          # (st07 has one such triangle of its own)
+
+
+def far_breakables(types):
+    """[(type name, placements past BREAK_LIMIT, farthest |x| or |z|)] of the breakable types (category 2, or any
+    with broken / debris models)."""
+    out = []
+    for t in types:
+        if t.get('category') != 2 and not (t.get('models') and any(t['models'][1:])):
+            continue
+        d = [max(abs(p['pos'][0]), abs(p['pos'][2])) for p in t.get('placements', ())]
+        bad = [x for x in d if x > BREAK_LIMIT]
+        if bad:
+            out.append((t['name'], len(bad), max(bad)))
+    return out
+
+
+def off_origin_breakables(types, limit=10.0):
+    """[(type name, gap)] of breakable types whose intact mesh lies more than `limit` game units from the object's
+    origin: the game turns pieces about the object's origin, so they sink through the floor (st03, 2026-11-29:
+    origins at 0, 0, 0 after applying the location, pieces 'sucked down')."""
+    out = []
+    for t in types:
+        models = t.get('models') or ()
+        if not models or models[0] is None or not any(models[1:]):
+            continue
+        pts = [v[0] for m in models[0]['meshes'] for v in m.get('verts', ())]
+        if not pts:
+            continue
+        gap = max(max(0.0, min(p[k] for p in pts), -max(p[k] for p in pts)) for k in range(3))
+        if gap > limit:
+            out.append((t['name'], gap))
+    return out
+
+
 PLACEMENT_EDIT = None    # objects added / deleted, types as imported: dict(kept=[offsets], new=[(placement, template)])
 
 
@@ -1023,6 +1083,22 @@ def export_models(context, game_original_alr, out_alr_path, scale, background_an
     vstats, ostats, casters = inp['vstats'], inp['ostats'], inp['casters']
     fx_models, fx_keys, fx_names = inp['fx_models'], inp['fx_keys'], inp['fx_names']
     report = list(inp['report'])
+    far = far_breakables(types)
+    if far:
+        for name, n, worst in far:
+            print('Phantom Dust export warning: %s: %d placement(s) more than %d game units (%.0f m) from the map '
+                  'centre along X or Z (farthest %.0f units). Their broken pieces and debris will not appear: move '
+                  'the map closer to 0, 0' % (name, n, BREAK_LIMIT, BREAK_LIMIT * scale, worst))
+        report.append('WARNING: %d breakable type(s) too far from the map centre, pieces won\'t appear (see System '
+                      'Console)' % len(far))
+    off = off_origin_breakables(types)
+    if off:
+        for name, gap in off:
+            print('Phantom Dust export warning: %s: its origin is %.0f game units (%.1f m) away from its mesh. Broken '
+                  'pieces and debris then fall through the floor: select it and use Object > Set Origin > Origin to '
+                  'Geometry (or to 3D Cursor at its base)' % (name, gap, gap * scale))
+        report.append('WARNING: %d breakable type(s) with the origin away from the mesh, pieces fall through the '
+                      'floor (see System Console)' % len(off))
     dg = model_digests(inp, texture_budget_mb, lightmap_budget_mb)
     same_slots = {k for k in (0, 1, 2)
                   if roundtrip.unchanged(scene, stage, 'visual_%d' % k, dg['visual_%d' % k], alr_path=game_original_alr)}
@@ -1389,6 +1465,14 @@ def export_scene(context, base_path, out_path, scale, remove_objects=False, obje
             block, stats = collision_build.build_block(tris)
             b = bytearray(collision_build.append_collision(bytes(b), block))
             report.append('%d collision triangles' % stats['triangles'] + (' (%d degenerate skipped)' % stats['skipped'] if stats.get('skipped') else ''))
+        far = stray_collision(tris)
+        if far:
+            where = ', '.join('(%.1f, %.1f, %.1f) m' % cv.to_blender(c, scale) for c in far[:5])
+            print('Phantom Dust export warning: %d collision triangles lie far away from the rest of the map, around %s '
+                  '(Blender location). They stretch the collision area, and broken pieces and debris then fall '
+                  'through the floor in parts of the map: delete or move them' % (len(far), where))
+            report.append('WARNING: %d collision triangles far from the rest of the map (around %s): pieces may fall '
+                          'through the floor' % (len(far), where))
         low = floors_below_kill_height(tris)
         if low:
             print('Phantom Dust export warning: %d walkable collision triangles are below the game\'s fall-out height '

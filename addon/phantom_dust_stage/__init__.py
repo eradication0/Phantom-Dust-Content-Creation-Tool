@@ -20,6 +20,37 @@ from .objects_import import part_kind
 
 PRESET_ITEMS = [(k, objects_build.LABELS.get(k, k.title()), v[2])
                 for k, v in objects_build.PRESETS.items()]
+def _effective_type(c):
+    """(category, type) a collection exports as: its preset's, or the typed one (preset GAME)."""
+    v = objects_build.PRESETS.get(c.pd_preset, (None,))
+    if c.pd_preset == 'GAME' or v[0] is None:
+        return int(c.pd_category), int(c.pd_type)
+    return v[0], v[1]
+
+
+BEHAVIOUR_ITEMS = [('T%d_%d' % t, '%d-%d  %s%s' % (t[0], t[1], objects_build.TYPES[t][0],
+                                                   '' if objects_build.TYPES[t][2] or 'usable' in
+                                                   objects_build.TYPES[t][0] else ' (not usable)'),
+                    ' '.join(objects_build.TYPES[t][1]), i) for i, t in enumerate(objects_build.TYPE_ORDER)] + [
+    ('OTHER', 'Other game type (numbers below)', 'A game type not tested yet: kept as the imported map had it', 999)]
+
+
+def _behaviour_get(c):
+    t = _effective_type(c)
+    return objects_build.TYPE_ORDER.index(t) if t in objects_build.TYPES else 999
+
+
+def _behaviour_set(c, v):
+    """The matching preset when there is one (so jump pads and imported settings keep working), else GAME with
+    the numbers."""
+    if 0 <= v < len(objects_build.TYPE_ORDER):
+        cat, typ = objects_build.TYPE_ORDER[v]
+        c.pd_category, c.pd_type = cat, typ
+        c.pd_preset = objects_build.preset_for(cat, typ)
+    else:
+        c.pd_preset = 'GAME'
+
+
 EFFECT_ITEMS = [(k, v[2], 'Works in every map', v[3]) for k, v in effects_build.PRESETS.items()] + [
     ('GAME', "Game original's (imported)", 'Each empty keeps the effect entry it was imported with. Only works '
      'in the map it came from (its textures and sounds live there)', 99)]
@@ -212,7 +243,8 @@ class PDSTAGE_OT_export(bpy.types.Operator, ExportHelper):
             return {'CANCELLED'}
         context.scene.pd_game_original = self.game_original
         context.scene.pd_scale = self.scale
-        self.report({'INFO'}, 'Exported %s: %s' % (os.path.basename(self.filepath), msg))
+        self.report({'WARNING'} if 'WARNING:' in msg else {'INFO'},
+                    'Exported %s: %s' % (os.path.basename(self.filepath), msg))
         return {'FINISHED'}
 
 
@@ -235,20 +267,27 @@ class PDSTAGE_PT_collection(bpy.types.Panel):
             return
         if parent is not None and parent.pd_role == 'OBJECTS':
             lay.label(text='Object type (in %s)' % parent.name, icon='OBJECT_DATA')
-            lay.prop(c, 'pd_preset')
-            box = lay.box()
-            col = box.column(align=True)
-            for k, line in enumerate(objects_build.HELP.get(c.pd_preset, ())):
-                col.label(text=line, icon='INFO' if k == 0 else 'BLANK1')
-            if c.pd_preset == 'GAME':
+            lay.prop(c, 'pd_behaviour', text='')
+            cat, typ = _effective_type(c)
+            if (cat, typ) not in objects_build.TYPES:
                 row = lay.row(align=True)
                 row.prop(c, 'pd_category')
                 row.prop(c, 'pd_type')
-            cat = c.pd_category if c.pd_preset == 'GAME' else objects_build.PRESETS[c.pd_preset][0]
+            info = objects_build.type_info(cat, typ)
+            box = lay.box()
+            col = box.column(align=True)
+            if info is None:
+                for k, line in enumerate(objects_build.HELP.get(c.pd_preset, ())):
+                    col.label(text=line, icon='QUESTION' if k == 0 else 'BLANK1')
+            else:
+                for k, line in enumerate(info[1]):
+                    col.label(text=line, icon=('INFO' if info[2] else 'ERROR') if k == 0 else 'BLANK1')
+                if not info[2]:
+                    col.label(text='Not usable as a normal breakable', icon='BLANK1')
             states = objects_build.PRESETS[c.pd_preset][3]
             destructible = cat == 2 or 'B' in states                        # category 2 = breakable objects
             if destructible:
-                if c.pd_preset not in ('BREAK_TOUCH', 'TOUCH_ROLL', 'FALLING_SIGN', 'EVENT_PROP'):
+                if c.pd_preset not in ('EVENT_PROP', 'BRIDGE_SECTION', 'FALLING_BRIDGE'):
                     lay.prop(c, 'pd_hits')
                 import re
                 tag = re.search(r'dmg:\s*(\d+)', c.name, re.I)
@@ -258,8 +297,6 @@ class PDSTAGE_PT_collection(bpy.types.Panel):
                     lay.prop(c, 'pd_damage')
                 if 'B' in states:
                     lay.prop(c, 'pd_pieces_hurt')
-                if 'D' in states:
-                    lay.prop(c, 'pd_debris_stays')
                 lay.prop(c, 'pd_break_sound')
                 if 'B' in states or 'D' in states:
                     lay.prop(c, 'pd_piece_sound')
@@ -273,11 +310,9 @@ class PDSTAGE_PT_collection(bpy.types.Panel):
             box = lay.box()
             col = box.column(align=True)
             col.label(text='Parts: objects parented to a placement, named', icon='OUTLINER_OB_MESH')
-            if 'B' in states:
-                col.label(text='break_...  broken piece that falls as physics debris', icon='BLANK1')
-                col.label(text='stay_...   broken piece that stays where it is', icon='BLANK1')
-            if 'D' in states:
-                col.label(text='debris_... what is left after breaking', icon='BLANK1')
+            if destructible:
+                col.label(text='break_...  physics part (one body on debris types)', icon='BLANK1')
+                col.label(text='stay_...   appears after breaking, stays', icon='BLANK1')
             col.label(text='collider_... collision (default: its own mesh)', icon='BLANK1')
             if destructible:
                 col.label(text='collider_broken_... collision once broken', icon='BLANK1')
@@ -414,11 +449,11 @@ class PDSTAGE_PT_object_part(bpy.types.Panel):
         ob = context.object
         n = ob.name.lower()
         if part_kind(ob) == 'debris':
-            lay.label(text='debris_: what is left after breaking', icon='MOD_EXPLODE')
+            lay.label(text='Moves as one body (older debris_ part)', icon='MOD_EXPLODE')
         elif n.startswith('stay_') or (not n.startswith('break_') and ob.get('pd_stay')):
             lay.label(text='stay_: stays where it is (no physics)', icon='PINNED')
         else:
-            lay.label(text='break_: falls as physics debris', icon='MOD_PHYSICS')
+            lay.label(text='break_: physics part', icon='MOD_PHYSICS')
         lay.label(text='Rename break_ <-> stay_ to switch', icon='BLANK1')
 
 
@@ -512,13 +547,18 @@ def register():
     bpy.types.Collection.pd_preset = EnumProperty(
         name='Behaviour', items=PRESET_ITEMS, default='SOLID',
         description='What these objects do in game')
+    bpy.types.Collection.pd_behaviour = EnumProperty(
+        name='Behaviour', items=BEHAVIOUR_ITEMS, get=_behaviour_get, set=_behaviour_set,
+        description='What the object does in game (each type measured in game; hover for details)')
     bpy.types.Collection.pd_category = bpy.props.IntProperty(
         name='Category', default=2, min=0, max=255,
         description='Game object category (from the imported map)')
     bpy.types.Collection.pd_type = bpy.props.IntProperty(
         name='Type', default=1, min=0, max=255, description='Game object type within the category')
     bpy.types.Collection.pd_debris_stays = BoolProperty(
-        name='Debris stays', default=False, description='Debris stays on the ground (off: it disappears)')
+        name='Show debris', default=True,
+        description='Debris root value 0 (on) or 2 (off). Debris test map and st03 tests: on = the Debris is '
+                    'launched and fades; off = the Debris never shows (imported game objects keep their own)')
     bpy.types.Collection.pd_effect = EnumProperty(
         name='Effect', items=EFFECT_ITEMS, default='STEAM_PIPE',
         description='Which of the game\'s effects to place (copied from your game files when exporting)')
@@ -653,7 +693,7 @@ def unregister():
 
 SCENE_PROPS = ('pd_char_ambient', 'pd_char_light', 'pd_stage_ambient', 'pd_stage_light', 'pd_sun', 'pd_light_custom',
                'pd_game_preview', 'pd_imported', 'pd_scale', 'pd_game_original')
-COLLECTION_PROPS = ('pd_break_sound', 'pd_piece_sound', 'pd_effect', 'pd_damage', 'pd_hits', 'pd_pieces_hurt', 'pd_pad_visible', 'pd_jump_power', 'pd_debris_stays', 'pd_preset',
+COLLECTION_PROPS = ('pd_behaviour', 'pd_break_sound', 'pd_piece_sound', 'pd_effect', 'pd_damage', 'pd_hits', 'pd_pieces_hurt', 'pd_pad_visible', 'pd_jump_power', 'pd_debris_stays', 'pd_preset',
                     'pd_category', 'pd_type',
                     'pd_surface_pick', 'pd_surface', 'pd_collide', 'pd_role')
 OBJECT_PROPS = ('pd_surface_pick', 'pd_surface')

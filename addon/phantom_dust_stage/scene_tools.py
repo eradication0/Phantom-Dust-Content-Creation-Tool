@@ -232,6 +232,12 @@ def _crate_material():
 
 
 SPAWN_ITEMS = [
+    ('BREAK_INERTIA', 'Inertia Breakable', 'A box whose 8 break_ pieces fly along the hit, roll a little and fade '
+                                           'after about 5 s (type 2-18, the longest of its kind)'),
+    ('BREAK_FALL', 'Fall Down Breakable', 'A box whose 8 break_ pieces fall straight down and fade after about 3 s '
+                                          '(type 2-23, the longest of its kind)'),
+    ('BREAK_COLLIDER', 'Collider Breakable', 'A box that breaks off as one body players can stand on: it falls down, '
+                                             'stays a few seconds and fades (type 2-29, the longest of its kind)'),
     ('JUMP_PAD', 'Jump Pad', 'A jump pad (Objects > Jump Pad)'),
     ('RESTRICTED', 'Restriction Wall', 'An invisible wall that keeps players in (Colliders, surface 10)'),
     ('BREAKABLE', 'Breakable Box', 'A box that breaks into 8 pieces, with its collider (Objects)'),
@@ -239,6 +245,47 @@ SPAWN_ITEMS = [
     ('SHADOW_BOX', 'Shadow Caster', 'A quad that casts real-time character shadows in game (ShadowCasters): '
                                    'press Stretch/Fix Shadow Casters to stretch it along the Sun'),
 ]
+
+
+def _spawn_breakable(scene, at, coll_name, preset, collider=False):
+    """A 2 m box (Objects > coll_name, behaviour preset) with its collider. collider=False: 8 break_ pieces (each
+    flies or falls on its own). collider=True: one break_ body the size of the box (a debris type: exported as the
+    Debris, one body players can stand on)."""
+    objs = _role_collection(scene, 'OBJECTS', 'Objects')
+    tc = bpy.data.collections.get(coll_name)
+    if tc is None or tc.name not in objs.children:
+        tc = _collection(scene, coll_name, objs)
+    tc.pd_preset = preset
+    tc.pd_hits = 2
+    mat = _crate_material()
+    ob = bpy.data.objects.new(coll_name, _box_mesh(coll_name, (2.0, 2.0, 2.0), (0, 0, 1.0), mat))
+    ob.location = at
+    ob.hide_render = True
+    tc.objects.link(ob)
+    col = bpy.data.objects.new('collider_' + coll_name, _box_mesh('collider_' + coll_name, (2.0, 2.0, 2.0), (0, 0, 1.0)))
+    col['pd_part'] = 'collider'
+    col.display_type = 'WIRE'
+    col.parent = ob
+    col.hide_render = True
+    tc.objects.link(col)
+
+    def part(name, size, centre):
+        p = bpy.data.objects.new(name, _box_mesh(name, size, centre, mat))
+        p['pd_part'] = 'broken'
+        p.parent = ob
+        p.hide_render = True
+        tc.objects.link(p)
+        p.hide_set(True)                       # parts sit inside the box: shown with the eye icon
+    if collider:                               # the whole box breaks off as one body (no stay_ parts)
+        part('break_%s body' % coll_name, (1.9, 1.9, 1.9), (0, 0, 1.0))
+        return ob
+    k = 0
+    for z in (0.5, 1.5):
+        for y in (-0.5, 0.5):
+            for x in (-0.5, 0.5):
+                k += 1
+                part('break_%s %d' % (coll_name, k), (0.95, 0.95, 0.95), (x, y, z))
+    return ob
 
 
 class PDSTAGE_OT_spawn_example(bpy.types.Operator):
@@ -278,34 +325,11 @@ class PDSTAGE_OT_spawn_example(bpy.types.Operator):
             walls.objects.link(ob)
             from . import restricted
             restricted.refresh(scene)
-        elif self.kind == 'BREAKABLE':
-            objs = _role_collection(scene, 'OBJECTS', 'Objects')
-            tc = _collection(scene, 'Collapse in Place', objs)
-            tc.pd_preset = 'CRUMBLE'
-            tc.pd_hits = 2
-            mat = _crate_material()
-            ob = bpy.data.objects.new('Breakable', _box_mesh('Breakable', (2.0, 2.0, 2.0), (0, 0, 1.0), mat))
-            ob.location = at
-            ob.hide_render = True
-            tc.objects.link(ob)
-            col = bpy.data.objects.new('collider_Breakable', _box_mesh('collider_Breakable', (2.0, 2.0, 2.0), (0, 0, 1.0)))
-            col['pd_part'] = 'collider'
-            col.display_type = 'WIRE'
-            col.parent = ob
-            col.hide_render = True
-            tc.objects.link(col)
-            k = 0
-            for z in (0.5, 1.5):
-                for y in (-0.5, 0.5):
-                    for x in (-0.5, 0.5):
-                        k += 1
-                        name = 'break_Breakable %d' % k
-                        p = bpy.data.objects.new(name, _box_mesh(name, (0.95, 0.95, 0.95), (x, y, z), mat))
-                        p['pd_part'] = 'broken'
-                        p.parent = ob
-                        p.hide_render = True
-                        tc.objects.link(p)
-                        p.hide_set(True)          # pieces sit inside the box: shown with the eye icon
+        elif self.kind in ('BREAKABLE', 'BREAK_INERTIA', 'BREAK_FALL', 'BREAK_COLLIDER'):
+            name, preset = {'BREAKABLE': ('Pieces Fly', 'CRUMBLE'), 'BREAK_INERTIA': ('Inertia Breakable', 'BREAK_TOUCH'),
+                            'BREAK_FALL': ('Fall Down Breakable', 'COLLAPSING_FLOOR'),
+                            'BREAK_COLLIDER': ('Collider Breakable', 'DEBRIS_FALLS')}[self.kind]
+            ob = _spawn_breakable(scene, at, name, preset, collider=self.kind == 'BREAK_COLLIDER')
         elif self.kind == 'SHADOW_BOX':
             casters = _role_collection(scene, 'SHADOWS', 'ShadowCasters')
             me = bpy.data.meshes.new('ShadowCaster')          # one quad facing up: Stretch makes the volume
@@ -623,6 +647,7 @@ class PDSTAGE_PT_sidebar(bpy.types.Panel):
         grid = col.grid_flow(columns=2, align=True)
         for k, name, _d in SPAWN_ITEMS:
             icon = {'JUMP_PAD': 'TRIA_UP_BAR', 'RESTRICTED': 'CANCEL', 'BREAKABLE': 'MOD_EXPLODE', 'STEAM': 'SHADERFX',
+                    'BREAK_INERTIA': 'MOD_PHYSICS', 'BREAK_FALL': 'SORT_ASC', 'BREAK_COLLIDER': 'MESH_PLANE',
                     'RT_LIGHT': 'LIGHT_POINT', 'SHADOW_BOX': 'MOD_MASK'}[k]
             grid.operator(PDSTAGE_OT_spawn_example.bl_idname, text=name, icon=icon).kind = k
         parts = broken_parts(s)
