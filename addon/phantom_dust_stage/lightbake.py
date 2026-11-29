@@ -419,6 +419,10 @@ def write_shade(ob, scene):
     uv = me.uv_layers.get(UV_NAME)
     if light is None or uv is None:
         return False
+    if ob.mode == 'EDIT' or me.is_editmode:
+        # in Edit Mode a new attribute has no data (IndexError inside the property update): the caller falls back
+        # to the plain light-map view; the full preview comes back when it is turned on again in Object Mode
+        return False
     shade = shade_sampler(light, scene)
     if shade is None:
         return False
@@ -441,37 +445,90 @@ def write_shade(ob, scene):
     return True
 
 
+VIEW_SAVED = 'pd_view_saved'
+
+
+def _save_slots(ob):
+    """Each slot's link and Object-level material, before the preview swaps them (JSON on the object)."""
+    import json
+    ob[VIEW_SAVED] = json.dumps([[sl.link, sl.material.name if sl.link == 'OBJECT' and sl.material else None, None]
+                                 for sl in ob.material_slots])
+
+
+def _mark_placed(ob, i, view):
+    import json
+    try:
+        saved = json.loads(ob.get(VIEW_SAVED, '[]'))
+        saved[i][2] = view.name
+        ob[VIEW_SAVED] = json.dumps(saved)
+    except (ValueError, IndexError, TypeError):
+        pass
+
+
+def _restore_slots(ob):
+    """End the preview on one object: every slot back to the link and material it had before (saved by
+    _save_slots). A temporary copy picked from the browse list (another object's PDBakeView_...) gives way to the
+    real material it stands for (pd_view_of), set on the mesh. Without saved data (or when the slot count changed)
+    slots holding a copy go back to Data, and a slot with nothing underneath gets the copy's real material."""
+    import json
+    try:
+        saved = json.loads(ob.get(VIEW_SAVED, '')) if ob.get(VIEW_SAVED) else None
+    except ValueError:
+        saved = None
+    if saved is not None and len(saved) != len(ob.material_slots):
+        saved = None
+    for i, slot in enumerate(ob.material_slots):
+        cur = slot.material if slot.link == 'OBJECT' else None
+        if not is_view_material(cur):
+            continue                                     # not a preview copy (or the user put a real one there)
+        link, obj_mat, placed = saved[i] if saved is not None else ('DATA', None, None)
+        real = bpy.data.materials.get(cur.get('pd_view_of', '')) if cur.get('pd_view_of') else None
+        slot.material = None
+        if placed is not None and cur.name == placed:    # the copy this preview put there: as it was
+            slot.link = link
+            if link == 'OBJECT':
+                slot.material = bpy.data.materials.get(obj_mat) if obj_mat else None
+        else:                                            # borrowed from another object, or no saved data
+            slot.link = 'DATA'
+            if real is not None and saved is not None and i < len(ob.data.materials):
+                ob.data.materials[i] = real
+        if slot.link == 'DATA' and slot.material is None and real is not None and i < len(ob.data.materials):
+            ob.data.materials[i] = real                  # nothing underneath: the material the copy stood for
+    if VIEW_SAVED in ob:
+        del ob[VIEW_SAVED]
+
+
 def show_baked(scene, on):
     """Show every baked mesh lit by its bake (object-level material slots, the mesh keeps its own) or back.
-    PD materials show their own texture times the light map, sharp; other materials the exported texture."""
+    PD materials show their own texture times the light map, sharp; other materials the exported texture.
+    Every object is restored first, then the lit copies are made, so removing one object's copy can't empty a
+    slot on another; leftover copies nothing uses are deleted."""
     pd_material.ensure_group()
-    for ob in scene.objects:
-        if ob.type != 'MESH':
-            continue
-        light = baked_light(ob) if on else None
-        img = light
-        has_uv = ob.data.uv_layers.get(UV_NAME) is not None
-        if on and has_uv:
+    meshes = [ob for ob in scene.objects if ob.type == 'MESH']
+    for ob in meshes:
+        _restore_slots(ob)
+    if on:
+        for ob in meshes:
+            light = baked_light(ob)
+            img = light
+            if ob.data.uv_layers.get(UV_NAME) is None:
+                continue
             keep_texture_uv_active(ob.data)
-        for i, slot in enumerate(ob.material_slots):
-            if slot.link == 'OBJECT' and is_view_material(slot.material):
-                old = slot.material
-                slot.material = None
-                slot.link = 'DATA'
-                if old.users == 0 and old.name.startswith(VIEW_PREFIX + ob.name):
-                    bpy.data.materials.remove(old)
-            if not on or not has_uv:
-                continue
-            m = slot.material
-            if light is not None and pd_material.group_node(m) is not None and \
-                    'Light Map' in pd_material.group_node(m).inputs:
-                view = _lit_copy(ob, i, m, light)
-            elif img is not None:
-                view = _view_material(img)
-            else:
-                continue
-            slot.link = 'OBJECT'
-            slot.material = view
+            _save_slots(ob)
+            for i, slot in enumerate(ob.material_slots):
+                m = slot.material
+                if light is not None and pd_material.group_node(m) is not None and \
+                        'Light Map' in pd_material.group_node(m).inputs:
+                    view = _lit_copy(ob, i, m, light)
+                elif img is not None:
+                    view = _view_material(img)
+                else:
+                    continue
+                slot.link = 'OBJECT'
+                slot.material = view
+                _mark_placed(ob, i, view)
+    for m in [m for m in bpy.data.materials if is_view_material(m) and m.users == 0]:
+        bpy.data.materials.remove(m)
 
 
 def _show_update(self, context):

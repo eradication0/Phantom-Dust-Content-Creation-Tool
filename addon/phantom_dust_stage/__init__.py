@@ -186,7 +186,7 @@ class PDSTAGE_OT_export(bpy.types.Operator, ExportHelper):
                     'for preserving unedited parts" keep the original file\'s bytes, and simple edits are written '
                     'into the original records. Off: both files are built from what is in the scene')
     install_to_game: BoolProperty(
-        name='Install into the game', default=False,
+        name='Install into the game', default=True,
         description='Also copy the exported files over the game original in the game data folder, so it is playable '
                     'right away. The game\'s own files are backed up first (Map\\pd_addon_backup); '
                     'Restore Game Original puts them back')

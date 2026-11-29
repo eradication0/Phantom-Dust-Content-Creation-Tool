@@ -26,6 +26,17 @@ files (`stNN.dat` and `stNN.alr`) and can install them for you.
 
 Skill animations/projectiles are planned later.
 
+## What's new in 1.5.1
+
+- **Show Baked Lighting keeps material slots**: each slot's link (Data / Object) and Object-level material are saved
+  before the preview and put back exactly when it ends (Bake Lighting ends it when it starts); a temporary copy picked
+  from the browse list gives way to the real material it stands for. Fix found by a friend of the project.
+- **Show Baked Lighting in Edit Mode** no longer fails on normal-mapped / shiny materials: they show the plain
+  light-map preview there, the full one again in Object Mode.
+- **Black objects**: a selected mesh whose PD material reads PD_Light but has none gets a white one; the material
+  panel warns when PD_Light is black all over, with **Reset PD_Light to White** (keeps the shine mask).
+- **Install into the game** is on by default when exporting.
+
 ## What's new in 1.5.0
 
 - **Object Behaviour dropdown**: every game object type (category-type) is listed with a short description, measured

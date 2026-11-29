@@ -468,6 +468,7 @@ def _timer():
         _sun_colour_sync()
         _sync_view_copies()
         sync_preview()
+        _keep_light_layers()
     except Exception:                                    # never let the timer die on an odd state
         pass
     return 0.2
@@ -998,6 +999,28 @@ def ensure_light_layer(ob):
     return True
 
 
+def _keep_light_layers():
+    """Selected meshes whose material reads PD_Light but that lost it (a new object given the material, Convert to
+    Mesh, a join or a modifier applied that drops it): a white one again, so they don't turn black."""
+    ctx = bpy.context
+    if getattr(ctx, 'mode', 'OBJECT') != 'OBJECT':
+        return
+    for ob in getattr(ctx, 'selected_objects', None) or ():
+        if ob.type != 'MESH' or ob.data.color_attributes.get(LIGHT_LAYER) is not None or ob.data.library:
+            continue
+        if any(_uses_light_layer(sl.material) for sl in ob.material_slots if sl.material is not None):
+            ensure_light_layer(ob)
+
+
+def light_layer_dark(me, samples=4000):
+    """True when PD_Light is (nearly) black everywhere: lost light, not a bake (a bake is never black all over)."""
+    layer = me.color_attributes.get(LIGHT_LAYER)
+    if layer is None or not len(layer.data):
+        return False
+    step = max(1, len(layer.data) // samples)
+    return all(max(layer.data[i].color[:3]) < 0.02 for i in range(0, len(layer.data), step))
+
+
 def _uses_light_layer(mat):
     g = group_node(mat)
     if g is None:
@@ -1220,6 +1243,34 @@ class PDSTAGE_OT_add_light_layer(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class PDSTAGE_OT_white_light_layer(bpy.types.Operator):
+    """Set the selected meshes' PD_Light to white (no baked light), when it went black. Bake Lighting fills it again
+    with real light"""
+    bl_idname = 'pdstage.white_light_layer'
+    bl_label = 'Reset PD_Light to White'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        n = 0
+        for o in {o for o in (context.object, *context.selected_objects) if o is not None and o.type == 'MESH'}:
+            layer = o.data.color_attributes.get(LIGHT_LAYER)
+            if layer is None:
+                n += ensure_light_layer(o)
+                continue
+            # keep the alpha: it is the shine mask
+            cols = [0.0] * (4 * len(layer.data))
+            layer.data.foreach_get('color', cols)
+            for i in range(0, len(cols), 4):
+                cols[i] = cols[i + 1] = cols[i + 2] = 1.0
+            layer.data.foreach_set('color', cols)
+            o.data.update()
+            n += 1
+        self.report({'INFO'}, 'PD_Light set to white on %d object%s' % (n, '' if n == 1 else 's'))
+        return {'FINISHED'}
+
+
 class PDSTAGE_OT_link_baked_light(bpy.types.Operator):
     """Use the PD_Light colour attribute (filled by Bake Lighting) as the baked light"""
     bl_idname = 'pdstage.link_baked_light'
@@ -1293,6 +1344,11 @@ class PDSTAGE_PT_material(bpy.types.Panel):
             box.label(text='This mesh has no PD_Light: shows black here', icon='ERROR')
             box.label(text='(the game uses white). Bake Lighting, or:')
             box.operator(PDSTAGE_OT_add_light_layer.bl_idname, icon='ADD')
+        elif _uses_light_layer(mat) and context.mode == 'OBJECT' and light_layer_dark(ob.data):
+            box = lay.box()
+            box.label(text='PD_Light is black on this mesh: it shows', icon='ERROR')
+            box.label(text='black here and in game. Bake Lighting, or:')
+            box.operator(PDSTAGE_OT_white_light_layer.bl_idname, icon='SHADING_SOLID')
 
         box = lay.box()
         box.label(text='Maps', icon='TEXTURE')
@@ -1372,4 +1428,4 @@ class PDSTAGE_PT_material(bpy.types.Panel):
 
 
 classes = (PDSTAGE_OT_make_material, PDSTAGE_OT_make_all_materials, PDSTAGE_OT_add_map, PDSTAGE_OT_remove_map, PDSTAGE_OT_paint_shine,
-           PDSTAGE_OT_unlink_input, PDSTAGE_OT_add_light_layer, PDSTAGE_OT_link_baked_light, PDSTAGE_PT_material)
+           PDSTAGE_OT_unlink_input, PDSTAGE_OT_add_light_layer, PDSTAGE_OT_white_light_layer, PDSTAGE_OT_link_baked_light, PDSTAGE_PT_material)
