@@ -59,6 +59,10 @@ PRESETS = {
     'DEBRIS_FALLS': (2, 29, 'break_ parts fall down, stay a few seconds', 'IBD'),
     'DEBRIS_GENTLE': (2, 47, 'break_ parts launched gently; stay_ parts float', 'IBD'),
     'BOB_DEBRIS':  (2, 52, 'Bobs up and down; breaks as Debris Flies Off', 'IBD'),
+    # keyframed moving objects (types the game leaves empty; Phantom Dust: Rebirth gives them the container's class)
+    'ALWAYS_ANIMATE': (2, 60, 'Plays its keyframed animation from the start of the map, collision moving with it',
+                       'IB'),
+    'BREAK_ANIMATE': (2, 61, 'Plays its keyframed animation once broken, collision moving with it', 'IB'),
 }
 
 # Object sounds (header 0xF8 entries): the values the game's own objects use, with what uses them
@@ -84,7 +88,24 @@ PIECE_SOUNDS = [         # [2]: its loose pieces hitting things
 ]
 
 # Types whose class moves the object by its own animation (Mvan): without one the game crashes on load
-NEEDS_ANIMATION = {(2, 6), (2, 26)}
+NEEDS_ANIMATION = {(2, 6), (2, 26), (2, 60), (2, 61)}
+
+# The game's jump pads carry their own effect block (object definition word [9], the Intact state), the same bytes in
+# every map that has pads (st05 / st06 / st07 / st08): class 11 (a sound, 79: the pad's hum) and class 7 (the purple
+# "jump point" particles), both at the pad's own origin.
+JUMP_PAD_EFFECTS = bytes.fromhex(
+    '454630300200b8000b00ff000000000000000000000000000000000000000000000000000000803f0000803f0000803f010000010000'
+    '0000000000000000000000009e42000000000000000000000000000000000000000000000000000000000000000000000700ff000000'
+    '000000000000000000000000000000000000000000000000803f0000803f0000803f00000000000000000000000000000000000000000000'
+    '000000000000000000000000000000000000000000000000000000000000')
+
+
+# Keyframed moving objects: the placement's own animation (location, rotation) is the object's animation. Phantom
+# Dust: Rebirth (pdnet gamepatches MovingObjects, 2026-11-30) gives 2-60 / 2-61 the container's class (2-6: plays
+# its Broken state's animation, its collision moving with joint 0) and breaks 2-60 by itself on its first update.
+# Written as: Intact and Broken = the same model, the Broken state's collision bound to joint 0, the animation on
+# joint 0 of the Broken state, repeated up to the last frame the game can key (the class holds the last frame).
+MOVING = {(2, 60), (2, 61)}
 
 # Types that move their Debris model, not their Broken pieces (debris test map): the export writes the break_ parts as
 # the Debris (one physics body, collision from its mesh) and keeps only the stay_ parts in the Broken model
@@ -103,6 +124,7 @@ LABELS = {
     'CEILING_FALL': 'Pieces Fall (3 s), Ceiling', 'DEBRIS_FLASH': 'Debris Flash (under 1 s)',
     'DEBRIS_SHORT': 'Debris Short (1-2 s)', 'DEBRIS_FALLS': 'Debris Falls Down', 'DEBRIS_GENTLE': 'Debris Gentle',
     'BOB_DEBRIS': 'Bobs, Debris Flies Off',
+    'ALWAYS_ANIMATE': 'Always Animate', 'BREAK_ANIMATE': 'Break to Animate',
 }
 
 # What each behaviour does, for the Collection panel (lines). "Pieces" = the Broken child collection / break_ parts,
@@ -110,6 +132,8 @@ LABELS = {
 _DEBRIS_NOTE = ('The break_ parts move together as one body players', 'can stand on; stay_ parts appear and stay.')
 _DEBRIS_TYPE = _DEBRIS_NOTE
 _PIECES_TYPE = ('Each break_ part flies as its own piece; stay_', 'parts stay where they are.')
+_MOVING_HELP = ('Keyframe the object itself (location, rotation):', 'the game plays that animation, its collision',
+                'moving along. Needs Phantom Dust: Rebirth.')
 HELP = {
     'SOLID': ('Never breaks. It blocks players and attacks like a', 'piece of the map; the camera passes through it.',
               'The game uses it for lamps and signs.'),
@@ -150,6 +174,8 @@ HELP = {
     'DEBRIS_SHORT': ('The break_ parts show 1-2 s, then fade.',) + _DEBRIS_NOTE,
     'DEBRIS_FALLS': ('The break_ parts fall down, stay a few seconds,', 'then fade.') + _DEBRIS_NOTE,
     'DEBRIS_GENTLE': ('The break_ parts are launched gently and fade fast;', 'stay_ parts float in the air forever.') + _DEBRIS_NOTE,
+    'ALWAYS_ANIMATE': _MOVING_HELP,
+    'BREAK_ANIMATE': _MOVING_HELP,
     'BOB_DEBRIS': ('Bobs up and down slowly. Breaks as Debris Flies Off:', 'the break_ parts are launched, fade after about',
                    '1 s.') + _DEBRIS_NOTE,
 }
@@ -198,6 +224,12 @@ TYPES = {
     (2, 54): ('Bobs, unbreakable', ('Bobs up and down faster, never breaks. Dawn City', 'signs and rubble.'), True),
     (2, 57): ('Falls at map start', ('Falls down as soon as the map starts.',), False),
     (2, 58): ('Falls, then collapses', ('Falls by itself (Sein bridges and floors).',), False),
+    (2, 60): ('Always animate (keyframes)', ('Plays its keyframed animation from the map start,',
+                                             'collision moving with it. Keyframe the object',
+                                             'itself. Needs Phantom Dust: Rebirth.'), True),
+    (2, 61): ('Break to animate (keyframes)', ('Plays its keyframed animation once broken ("Hits',
+                                               'to break"), collision moving with it. Keyframe the',
+                                               'object itself. Needs Phantom Dust: Rebirth.'), True),
     (2, 74): ('Rubble (untested setup)', ('Invisible in the test. The game\'s rubble is', 'collider breakable (value 2, damage 2).'), False),
 }
 for _t in range(65, 69):
@@ -211,7 +243,7 @@ TYPES[(2, 73)] = TYPES[(2, 75)] = ('Not usable (invisible)', ('Invisible, no col
 COLLIDER_BREAKABLE = {(2, 1), (2, 2), (2, 12), (2, 17), (2, 22), (2, 27), (2, 29), (2, 47), (2, 52), (2, 74)}
 
 # The Behaviour dropdown: the usable types first, then the others; "1-4  Unbreakable", its lines as the tooltip
-TYPE_ORDER = sorted(TYPES, key=lambda t: (not TYPES[t][2], t))
+TYPE_ORDER = sorted(TYPES, key=lambda t: (t not in MOVING, not TYPES[t][2], t))
 
 
 def collider_breakable(category, typ):
@@ -258,10 +290,14 @@ def add_objects(b, objects, placements):
     col_off, fx_off = [], []
     for o in objects:
         cols = list(o.get('collisions') or [o.get('collision'), None, None]) + [None, None, None]
+        joints = list(o.get('collision_joints') or []) + [None, None, None]   # per state: the joint it follows
         offs = []
-        for tris in cols[:3]:
+        for tris, joint in zip(cols[:3], joints[:3]):
             if tris:
                 block, _ = build_block(tris, grid=OBJECT_GRID)
+                if joint is not None:
+                    from .collision_build import bind_joint
+                    block = bind_joint(block, joint)
                 offs.append(len(buf))
                 buf += block
                 buf += b'\0' * (-len(buf) % 4)

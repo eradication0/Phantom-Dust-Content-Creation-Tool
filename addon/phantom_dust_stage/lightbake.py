@@ -347,7 +347,13 @@ def _lit_copy(ob, i, m, light):
     uv.uv_map = UV_NAME
     uv.location = (tex.location.x - 250, tex.location.y)
     nt.links.new(uv.outputs['UV'], tex.inputs['Vector'])
-    if keeps_detail(m) and write_shade(ob, bpy.context.scene):
+    if pd_material.scrolling(m).get('scroll'):
+        # scrolling (sbtscloud3): no light map or baked light in game (the export writes white): shown unbaked
+        nt.nodes.remove(tex)
+        nt.nodes.remove(uv)
+        g.inputs['Light Map Amount'].default_value = 0.0
+        return c
+    if keeps_detail(m) and not extra_light(ob, bpy.context.scene) and write_shade(ob, bpy.context.scene):
         # normal map / shine: the material's own look, the bake as shade (as exported: keeps_detail)
         nt.nodes.remove(tex)
         nt.nodes.remove(uv)
@@ -368,7 +374,7 @@ SHADE_LAYER = 'PD_BakeShade'
 
 
 def keeps_detail(m):
-    """A PD material with a normal map or a highlight colour. The game's light-map shader (lbts) has no sun term:
+    """A PD material with a normal map or a highlight colour, and no glow. The game's light-map shader (lbts) has no sun term:
     it draws texture x (ambient + light map), so a normal map (bumps from the sun) and the sun's shine vanish on it.
     Such materials keep their own shader (sbts / sbtsrefs: normal map and shine from the sun, as in game) and get
     the bake as vertex shade instead: how much of the game's own sun + ambient light the bake leaves (shadows)."""
@@ -376,9 +382,78 @@ def keeps_detail(m):
         return False
     try:
         st = pd_material.read(m)
+        if pd_material.glows(m):
+            # a glow (Emission Map) lives in the light map's alpha: only the light-map shader (lbts) draws it, so
+            # glowing materials stay light-mapped and give up their normal map / shine (as before 1.4.1)
+            return False
     except Exception:
         return False
     return bool(st.get('normal')) or any(st.get('specular', (0, 0, 0, 0))[:3])
+
+
+_LEVEL = {}            # image name, size -> its mean brightness in the game's gamma space
+
+
+def texture_level(ob):
+    """The mesh's texture brightness, 0-1, as the game sees it (the stored bytes, gamma space): the mean of its PD
+    materials' diffuse (texture x Diffuse Color). Weights the light above white in the light map (export)."""
+    vals = []
+    for sl in ob.material_slots:
+        m = sl.material
+        if m is None or pd_material.group_node(m) is None:
+            continue
+        try:
+            dc = pd_material.diffuse_colour(m)
+            img = pd_material._upstream_image(pd_material.group_node(m).inputs['Diffuse'])
+        except Exception:
+            continue
+        tint = sum(dc['diffuse_tint']) / 3.0
+        if img is None or not img.size[0] or not img.size[1]:
+            vals.append(sum(dc['diffuse_colour']) / 3.0 * tint)
+            continue
+        key = (img.name, tuple(img.size))
+        if key not in _LEVEL:
+            import numpy as np
+            px = np.empty(img.size[0] * img.size[1] * 4, dtype=np.float32)
+            img.pixels.foreach_get(px)
+            rgb = px.reshape(-1, 4)[:, :3]
+            if img.is_float:                                # linear pixels: as the game's bytes would hold them
+                rgb = np.power(np.clip(rgb, 0.0, 1.0), 1.0 / 2.2)
+            _LEVEL[key] = float(np.mean(rgb))
+        vals.append(_LEVEL[key] * tint)
+    return min(1.0, max(0.0, sum(vals) / len(vals))) if vals else 1.0
+
+
+_EXTRA = {}            # (image name, size, light colours) -> extra_light's answer
+
+
+def extra_light(ob, scene, lift=1.2, share=0.002):
+    """True when the object's light map holds light the game's sun can't give it: brighter than the full sun
+    (stage light + ambient) by `lift` on more than `share` of its pixels. That is the light of point, spot and area
+    lamps (and of glowing lamps' bounces), which the vertex shade of keeps_detail can only darken away (it is
+    the bake divided by the game's own sun, clipped at 1). Such meshes stay light-mapped, lamps and all, and give up
+    their normal map / shine."""
+    if not any(o.data.type != 'SUN' for o in lights(scene)):
+        return False
+    img = baked_light(ob)
+    if img is None or not img.size[0] or not img.size[1]:
+        return False
+    scol = tuple(round(x, 4) for x in tuple(getattr(scene, 'pd_stage_light', (0.706, 0.686, 0.608)))[:3])
+    key = (img.name, tuple(img.size), scol, round(lift, 3), round(share, 4))
+    if key in _EXTRA:
+        return _EXTRA[key]
+    import numpy as np
+    w, h = img.size
+    px = np.empty(w * h * 4, dtype=np.float32)
+    img.pixels.foreach_get(px)
+    rgb = px.reshape(-1, 4)[:, :3]
+    full = np.array(scol, dtype=np.float32) * lift + 0.02
+    bright = np.any(rgb > full, axis=1)
+    covered = px.reshape(-1, 4)[:, 3] > 0.0                      # pixels the mesh's UVs use
+    n = max(1, int(covered.sum()))
+    ans = bool((bright & covered).sum() > share * n)
+    _EXTRA[key] = ans
+    return ans
 
 
 def shade_sampler(img, scene):

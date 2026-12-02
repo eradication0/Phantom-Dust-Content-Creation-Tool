@@ -16,7 +16,7 @@
 import math
 import re
 
-from mathutils import Matrix
+from mathutils import Euler, Matrix, Quaternion, Vector
 
 from ._lib import alr_build, objects_build
 from .objects_import import part_kind
@@ -74,9 +74,94 @@ def _collider_tris(depsgraph, items, scale, surface):
     return tris
 
 
+def _moving(preset):
+    v = objects_build.PRESETS.get(preset)
+    return v is not None and (v[0], v[1]) in objects_build.MOVING
+
+
+def _keyed_range(o):
+    """(first, last) frame of the placement's own action, or None without one."""
+    ad = o.animation_data
+    if ad is None or ad.action is None:
+        return None
+    act = ad.action
+    if act.use_frame_range:
+        return float(act.frame_start), float(act.frame_end)
+    a, b = act.frame_range
+    return float(a), float(b)
+
+
+def _keyed_pose(o, curves, f, with_scale=False):
+    """The placement's world matrix at frame f from its own keyframes (location, rotation; channels without keys
+    keep the object's current values). The parent, if any, counts as standing still."""
+    def val(path, i, current):
+        fc = curves.get(path, {}).get(i)
+        return fc.evaluate(f) if fc is not None else current
+    loc = Vector([val('location', i, o.location[i]) for i in range(3)])
+    if o.rotation_mode == 'QUATERNION':
+        rot = Quaternion([val('rotation_quaternion', i, o.rotation_quaternion[i]) for i in range(4)]).normalized()
+    elif o.rotation_mode == 'AXIS_ANGLE':
+        a = [val('rotation_axis_angle', i, o.rotation_axis_angle[i]) for i in range(4)]
+        rot = Quaternion((a[1], a[2], a[3]), a[0])
+    else:
+        rot = Euler([val('rotation_euler', i, o.rotation_euler[i]) for i in range(3)], o.rotation_mode).to_quaternion()
+    sc = Vector([val('scale', i, o.scale[i]) for i in range(3)]) if with_scale else None
+    m = Matrix.LocRotScale(loc, rot, sc)
+    if o.parent is not None:
+        m = o.parent.matrix_world @ o.matrix_parent_inverse @ m
+    return m
+
+
+def rest_matrix(o):
+    """Where a moving object stands: its pose at the first frame of its animation (else where it is now)."""
+    rng = _keyed_range(o)
+    if rng is None:
+        return o.matrix_world
+    from .stage_extras import curves_of
+    return _keyed_pose(o, curves_of(o), rng[0], with_scale=True)
+
+
+def keyed_track(o, scale, loop=True):
+    """Joint 0's track of a moving object (its motion away from rest_matrix), sampled only where its motion needs it
+    (motion.adaptive_frames: the keyframes, then halves of each span until the game's interpolation between two
+    samples meets the curve; never finer than 2 frames) and thinned to the keys the game needs; repeated up to the
+    game's last frame when loop. One Blender frame = one game frame. None without an animation.
+    (Was: a sample every 2 frames over the whole action - two keys 9 minutes apart were 16200 samples, then a
+    thinning pass that was quadratic in them: minutes per object.)"""
+    rng = _keyed_range(o)
+    if rng is None:
+        return None
+    from .stage_extras import curves_of, blender_to_game
+    from .pdstage import motion
+    curves = curves_of(o)
+    f0, f1 = rng
+    if f1 <= f0:
+        return None
+    keyed = {round(k.co[0], 3) for cs in curves.values() for fc in cs.values() for k in fc.keyframe_points}
+    w0 = _keyed_pose(o, curves, f0).inverted()
+    cache = {}
+
+    def pose(f):
+        g = cache.get(f)
+        if g is None:
+            g = cache[f] = blender_to_game(w0 @ _keyed_pose(o, curves, f), scale)
+        return g
+
+    frames = motion.adaptive_frames(pose, f0, f1, {f for f in keyed if f0 <= f <= f1})
+    t = dict(joint=0, length=f1 - f0, T=[], R=[], S=[])
+    prev = None
+    for f in frames:
+        g = pose(f)
+        t['T'].append((f - f0, g[0][3], g[1][3], g[2][3]))
+        prev = motion.euler_near(g, prev)
+        t['R'].append((round(f - f0),) + tuple(prev))
+    t = motion.thin_keys(t)
+    return motion.looped(t, f1 - f0) if loop else t
+
+
 def placement(o, scale, tc, preset):
     """One placement's values for the .dat: dict(pos, rot[, extra])."""
-    mw = o.matrix_world
+    mw = rest_matrix(o) if _moving(preset) else o.matrix_world
     rot = cv.rot_to_game([list(r) for r in mw.to_3x3().normalized()])     # any rotation, as the game's own
     p = dict(pos=cv.to_game(mw.translation, scale), rot=rot)
     if o.get('pd_layouts'):                            # the placement lists it is in (default: list 0 only)
@@ -144,6 +229,7 @@ def _groups(tc):
     become one game object type (the game stores one model per type). Copies (Shift+D), linked duplicates (Alt+D),
     other meshes and scaled copies can all sit in the same collection."""
     groups = {}
+    moving = _moving(getattr(tc, 'pd_preset', 'SOLID'))
     for o in sorted((o for o in tc.objects if o.type == 'MESH' and not part_kind(o) and
                      not (o.parent is not None and (part_kind(o.parent) or o.parent.get('pd_part')))),
                     key=lambda o: cv.natural_key(o.name)):
@@ -151,6 +237,9 @@ def _groups(tc):
         # an imported object definition's own values (sounds, root values) keep definitions that share a model
         # apart (st06 oilcanA / oilcanB: other hits and break sound, one mesh)
         own = (tuple(o.get('pd_object_sounds', ())), str([list(r) for r in o.get('pd_root_values', ())]))
+        if moving and o.animation_data is not None and o.animation_data.action is not None:
+            # a moving object's animation is part of its type: each action its own object type
+            own += (o.animation_data.action.name, getattr(o.animation_data.action_slot, 'name', ''))
         groups.setdefault((_mesh_key(o), sc, own), []).append(o)
     return list(groups.items())
 
@@ -237,6 +326,8 @@ def _object_type(depsgraph, tc, name, insts, sc, scale, textures, stats):
     if preset == 'JUMP_PAD' and not getattr(tc, 'pd_pad_visible', False):
         no_model = True                                     # an invisible trigger: the mesh only sets its shape
     intact = [] if no_model else resolve(to_meshes(mesh_parts(depsgraph, insts[0], size, scale, textures, stats)))
+    if (category, typ) in objects_build.MOVING:
+        return _moving_type(depsgraph, tc, name, insts, size, scale, surface, intact, category, typ, hits, damage)
     models = [None if no_model else
               dict(meshes=list(intact), nodes=[dict(flags=0x0004, values=_root_values(
                   insts, 0, (0, 0, hits if hits > 1 else 0, 0)))]),
@@ -392,6 +483,8 @@ def _object_type(depsgraph, tc, name, insts, sc, scale, textures, stats):
         if models[2] is None:
             effects[2] = None
 
+    if preset == 'JUMP_PAD' and effects is None and getattr(tc, 'pd_pad_effect', True):
+        effects = [objects_build.JUMP_PAD_EFFECTS, None, None]     # the game's own pad: particles and hum
     placements = [placement(o, scale, tc, preset) for o in insts]
     # object animations: the broken pieces' Actions (stage_extras); the written model's pieces have rest pose
     # identity (their meshes are written where they stand), so the tracks are the pieces' motion from there
@@ -415,6 +508,46 @@ def _object_type(depsgraph, tc, name, insts, sc, scale, textures, stats):
             sounds[k] = int(choice, 16)
     return dict(name=name, models=models, collision=collision, collisions=collisions, effects=effects, anims=anims,
                 sounds=sounds, category=category, type=typ, placements=placements, preset=preset)
+
+
+def _moving_type(depsgraph, tc, name, insts, size, scale, surface, intact, category, typ, hits, damage):
+    """A keyframed moving object (objects_build.MOVING): Intact and Broken are the same model (one root joint), the
+    placement's animation is the Broken state's animation of joint 0, and the Broken state's collision follows
+    joint 0. Always Animate is broken by the game (Rebirth) as the map starts, Break to Animate by hits."""
+    if not intact:
+        raise ObjectsError('%s: a moving object needs a visible mesh' % insts[0].name)
+    track = keyed_track(insts[0], scale, loop=getattr(tc, 'pd_anim_loop', True))
+    if track is None:
+        raise ObjectsError('%s (%s) has no keyframes: keyframe the object itself (location / rotation), '
+                           'or pick another behaviour' % (insts[0].name, objects_build.LABELS.get(
+                               objects_build.preset_for(category, typ), 'moving object')))
+    from .pdstage import motion
+    run = motion.write_run([track])
+    breaks = (category, typ) != (2, 60)
+    values = (0, damage if breaks else 0, hits if breaks and hits > 1 else 0, 0)
+    intact_model = dict(meshes=list(intact), nodes=[dict(flags=0x0004, values=values)])
+    import copy
+    broken_model = dict(meshes=copy.deepcopy(list(intact)), nodes=[dict(flags=0x0004, values=(0, 0, 0, 0))])
+    owner = next((o for o in insts if any(part_kind(c) for c in o.children)), None)
+    cparts = []
+    if owner is not None:
+        from .stage_extras import rest_local
+        cparts = [(c, size @ rest_local(c)) for c in owner.children if part_kind(c) == 'collider']
+    else:
+        coll = _child(tc, 'collider')
+        cparts = [(o, size @ o.matrix_world) for o in coll.all_objects] if coll is not None else []
+    collision = _collider_tris(depsgraph, cparts, scale, surface)
+    if not collision and not any(o.get('pd_no_collider') for o in insts):
+        collision = _collider_tris(depsgraph, [(insts[0], size)], scale, surface)
+    sounds = [0xFFFF] * 8
+    choice = getattr(tc, 'pd_break_sound', 'KEEP')
+    if breaks and choice != 'KEEP':
+        sounds[1] = int(choice, 16)
+    placements = [placement(o, scale, tc, objects_build.preset_for(category, typ)) for o in insts]
+    return dict(name=name, models=[intact_model, broken_model, None], collision=collision or None,
+                collisions=[collision or None, collision or None, None], collision_joints=[None, 0, None],
+                effects=None, anims=[None, run, None], sounds=sounds, category=category, type=typ,
+                placements=placements, preset=objects_build.preset_for(category, typ))
 
 
 def _is_stay(p):
@@ -470,7 +603,7 @@ def add_to_files(types, alr_add_models, alr_added_roots):
         idx = len(objects)
         objects.append(dict(name=t['name'][:31], roots=tuple(roots), collision=t['collision'],
                             collisions=t.get('collisions'), effects=t.get('effects'), anims=t.get('anims'),
-                            sounds=t.get('sounds')))
+                            sounds=t.get('sounds'), collision_joints=t.get('collision_joints')))
         for p in t['placements']:
             cat, typ = p.get('class') or (t['category'], t['type'])
             placements.append(dict(object=idx, category=cat, type=typ, pos=p['pos'], rot=p['rot'],

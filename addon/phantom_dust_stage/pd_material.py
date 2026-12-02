@@ -28,7 +28,7 @@ from mathutils import Vector
 
 GROUP = 'PD Stage Shader'
 SPHERE_GROUP = 'PD Sphere Map'
-GROUP_VERSION = 14
+GROUP_VERSION = 16
 LIGHT_LAYER = 'PD_Light'
 SHINE_LAYER = 'PD_Shine'
 MAPS = ('Diffuse', 'Normal Map', 'Reflection Map', 'Emission Map')
@@ -78,8 +78,11 @@ SOCKETS = (
      'on the PD_LightUV map. Show Baked Lighting links it'),
     ('Lighting', 'Light Map Amount', 'NodeSocketFloat', 0.0, 0.0, 1.0,
      '1 = show the texture lit by the Light Map and the stage ambient, as the game draws a light-mapped surface'),
+    ('Lighting', 'Scrolling', 'NodeSocketFloat', 0.0, 0.0, 1.0,
+     'Set by Scrolling Textures: 1 = drawn like the game\'s scrolling shader (sbtscloud3): no baked light, shine '
+     'or reflection, only the sun on its two scrolling normal maps and the ambient'),
 )
-FACTOR = ('Shine Mask', 'Reflection Strength', 'Light Map Amount')
+FACTOR = ('Shine Mask', 'Reflection Strength', 'Light Map Amount', 'Scrolling')
 # hidden nodes inside the group that the add-on keeps in step with the scene (see sync_preview)
 SUN_DIR, VIEW_DIR, SUN_COL, AMB_COL, PREVIEW = 'pd_sun_dir', 'pd_view_dir', 'pd_sun_col', 'pd_ambient_col', 'pd_preview'
 
@@ -222,7 +225,10 @@ def _contents(ng):
 
     # ---- game look, in the game's gamma space (it does its maths on the stored bytes)
     g_tex = gamma(diffuse, 1 / GAMMA, (-1200, -1600))
-    g_bake = gamma(gi.outputs['Baked Light'], 1 / GAMMA, (-1200, -1750))
+    # a scrolling material (sbtscloud3) has no baked light, shine or reflection in game
+    scroll_off = math_('SUBTRACT', 1.0, gi.outputs['Scrolling'], loc=(-1350, -1850), clamp=True)
+    g_bake = gamma(mix(gi.outputs['Baked Light'], (1.0, 1.0, 1.0, 1.0), 'MIX', fac=gi.outputs['Scrolling'],
+                       loc=(-1350, -1750)), 1 / GAMMA, (-1200, -1750))
     g_spec = gamma(gi.outputs['Specular Color'], 1 / GAMMA, (-1200, -1900))
     g_refl = gamma(gi.outputs['Reflection Map'], 1 / GAMMA, (-1200, -2050))
     n = nmap.outputs['Normal']                                   # world-space normal (normal map applied)
@@ -238,16 +244,23 @@ def _contents(ng):
     ndv = math_('MAXIMUM', vmath('DOT_PRODUCT', n, view_dir.outputs[0], loc=(-1000, -2450), out=1), 0.0, loc=(-850, -2450))
     view_term = math_('SUBTRACT', 1.0, ndv, loc=(-700, -2450), clamp=True)
     shine = math_('MULTIPLY', math_('MULTIPLY', pw, view_term, loc=(-550, -2350)), gi.outputs['Shine Mask'], loc=(-400, -2350))
+    shine = math_('MULTIPLY', shine, scroll_off, loc=(-330, -2350))
     spec = vmath('SCALE', g_spec, None, loc=(-250, -2100))
     links.new(shine, spec.node.inputs['Scale'])
     # reflection: map * strength * shine mask * view term * sun light on the face * 4
     rscale = math_('MULTIPLY', math_('MULTIPLY', gi.outputs['Reflection Strength'], gi.outputs['Shine Mask'],
                                      loc=(-700, -2650)), view_term, loc=(-550, -2650))
-    rscale = math_('MULTIPLY', rscale, 4.0, loc=(-400, -2650))
+    rscale = math_('MULTIPLY', math_('MULTIPLY', rscale, 4.0, loc=(-400, -2650)), scroll_off, loc=(-330, -2650))
     refl = vmath('SCALE', vmath('MULTIPLY', g_refl, vmath('MULTIPLY', sun_term, g_bake, loc=(-550, -2800)),
                                loc=(-400, -2800)), None, loc=(-250, -2700))
     links.new(rscale, refl.node.inputs['Scale'])
+    # glow (Emission Map): shown on the game look too (in game it comes from the light map's alpha, so it needs
+    # Bake Lighting: the material panel says so), added in the game's gamma space and clipped to white, as the
+    # light map stores it
+    glow = mix(glow_col, gi.outputs['Emission Strength'], 'MULTIPLY', loc=(400, -600))
+    glow_g = mix(gamma(glow, 1 / GAMMA, (480, -650)), (1.0, 1.0, 1.0, 1.0), 'MULTIPLY', loc=(560, -650), clamp=True)
     game_g = vmath('ADD', vmath('ADD', lit, spec, loc=(-100, -1800)), refl, loc=(50, -1800))
+    game_g = mix(game_g, glow_g, 'ADD', loc=(120, -1800), clamp=True)
     game = gamma(game_g, GAMMA, (200, -1800))
     emit = node('ShaderNodeEmission', (400, -1400))
     links.new(game, emit.inputs['Color'])
@@ -258,26 +271,37 @@ def _contents(ng):
     links.new(emit.outputs['Emission'], pick.inputs[2])
     # like the game's lbts shader: texture x (stage ambient + light map), the light map holding sun and lamps only
     # (in the game's gamma space, like the game look: texture x (ambient + light map), then back to linear)
-    # the export clips the light map to 0-1 (an 8-bit texture): so does the preview (Blender's bake is HDR)
+    # The light map as the export stores it (visuals_export.image_levels), drawn as lbts does:
+    #   stored = min(light, 1); glow pixels: max(stored, glow) (the glow clipped to white, gamma space)
+    #   alpha = max(part above white x texture level / stored peak, glow peak / stored peak), at most 1
+    #   game = texture x (stored + ambient) + stored x alpha, clipped to white; all in the game's gamma space
+    # The part above white (lamps up close) is weighted by the texture's brightness (here the pixel's own, in the
+    # export the mesh's average): untextured it washed lamp light out to white far wider than Blender's lamps
+    def peak_of(c, loc):
+        sp = node('ShaderNodeSeparateColor', loc)
+        links.new(c, sp.inputs[0])
+        return math_('MAXIMUM', math_('MAXIMUM', sp.outputs[0], sp.outputs[1], loc=(loc[0] + 80, loc[1])),
+                     sp.outputs[2], loc=(loc[0] + 140, loc[1]))
+    tex_g = gamma(diffuse, 1 / GAMMA, (100, -250))
     lm_clip = mix(gi.outputs['Light Map'], (1.0, 1.0, 1.0, 1.0), 'MULTIPLY', loc=(100, -400), clamp=True)
-    lm_amb = mix(lm_clip, amb_col.outputs[0], 'ADD', loc=(250, -400))
-    # light above white: the export puts it into the light map's alpha, which the game adds on top untextured
-    # (light map x alpha, alpha = the part above white / the stored light, at most 1)
-    sep_over = node('ShaderNodeSeparateColor', (100, -550))
-    links.new(mix(gi.outputs['Light Map'], lm_clip, 'SUBTRACT', loc=(0, -550)), sep_over.inputs[0])
-    sep_lm = node('ShaderNodeSeparateColor', (100, -650))
-    links.new(lm_clip, sep_lm.inputs[0])
-    over = math_('MAXIMUM', math_('MAXIMUM', sep_over.outputs[0], sep_over.outputs[1], loc=(180, -550)),
-                 sep_over.outputs[2], loc=(240, -550))
-    peak = math_('MAXIMUM', math_('MAXIMUM', sep_lm.outputs[0], sep_lm.outputs[1], loc=(180, -650)),
-                 sep_lm.outputs[2], loc=(240, -650))
-    hot_a = math_('DIVIDE', over, math_('MAXIMUM', peak, 0.0001, loc=(300, -650)), loc=(340, -600), clamp=True)
-    hot = mix(lm_clip, hot_a, 'MULTIPLY', loc=(380, -560))
-    lm = gamma(mix(mix(gamma(diffuse, 1 / GAMMA, (250, -250)), lm_amb, 'MULTIPLY', loc=(400, -400)), hot, 'ADD',
-                   loc=(440, -420), clamp=True), GAMMA, (480, -400))
-    glow = mix(glow_col, gi.outputs['Emission Strength'], 'MULTIPLY', loc=(400, -600))
-    lm = mix(lm, glow, 'ADD', loc=(520, -450))                   # the light map's glow, added as the game does
-    lm_emit = node('ShaderNodeEmission', (650, -400))
+    over = peak_of(mix(gi.outputs['Light Map'], lm_clip, 'SUBTRACT', loc=(0, -550)), (100, -550))
+    lm_peak = peak_of(lm_clip, (100, -650))
+    tsep = node('ShaderNodeSeparateColor', (100, -750))
+    links.new(tex_g, tsep.inputs[0])
+    level = math_('DIVIDE', math_('ADD', math_('ADD', tsep.outputs[0], tsep.outputs[1], loc=(180, -750)),
+                                  tsep.outputs[2], loc=(240, -750)), 3.0, loc=(300, -750))
+    a_over = math_('DIVIDE', math_('MULTIPLY', over, level, loc=(300, -560)),
+                   math_('MAXIMUM', lm_peak, 0.0001, loc=(300, -650)), loc=(360, -600), clamp=True)
+    stored = mix(lm_clip, glow_g, 'LIGHTEN', loc=(300, -480))            # glow pixels: at least the glow
+    stored_peak = peak_of(stored, (300, -820))
+    a_glow = math_('DIVIDE', peak_of(glow_g, (300, -900)), math_('MAXIMUM', stored_peak, 0.0001, loc=(480, -860)),
+                   loc=(540, -880), clamp=True)
+    alpha = math_('MAXIMUM', a_over, a_glow, loc=(600, -700))
+    lm_amb = mix(stored, amb_col.outputs[0], 'ADD', loc=(420, -400))
+    hot = mix(stored, alpha, 'MULTIPLY', loc=(640, -560))
+    lm = gamma(mix(mix(tex_g, lm_amb, 'MULTIPLY', loc=(520, -400)), hot, 'ADD', loc=(700, -420), clamp=True),
+               GAMMA, (760, -400))
+    lm_emit = node('ShaderNodeEmission', (850, -400))
     links.new(lm, lm_emit.inputs['Color'])
     final = node('ShaderNodeMixShader', (800, 0))
     links.new(gi.outputs['Light Map Amount'], final.inputs['Fac'])
@@ -353,6 +377,7 @@ def _repair_new_inputs(ng, old, added=()):
     """Inputs added to the group appear on existing materials with the socket type's own default (black), not
     the group's: give them the group's default. Version 10 added Diffuse Color and Emission Color that way
     (black: every material went black), so they are reset to white where they were left black."""
+    rescroll = []
     for mat in bpy.data.materials:
         if not mat.use_nodes or mat.node_tree is None:
             continue
@@ -367,11 +392,18 @@ def _repair_new_inputs(ng, old, added=()):
                 inp = n.inputs.get('Shininess')
                 if inp is not None and not inp.is_linked:
                     inp.default_value = 127.0 - inp.default_value
+            if old < 16 and getattr(mat, 'pd_scroll', False):   # Scrolling input and the two normal maps' blend
+                rescroll.append(mat)
             if old < 11:                                 # left black by version 10
                 for name in ('Diffuse Color', 'Emission Color'):
                     inp = n.inputs.get(name)
                     if inp is not None and not inp.is_linked and max(inp.default_value[:3]) == 0.0:
                         inp.default_value = (1.0, 1.0, 1.0, 1.0)
+    for mat in rescroll:
+        try:
+            apply_scroll(mat)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
 
 
 def group_node(mat):
@@ -517,7 +549,7 @@ def register_props():
                                            'first: two layers moving apart make water ripple)', **vec)
     bpy.types.Material.pd_scroll_normal_b_image = bpy.props.PointerProperty(
         type=bpy.types.Image, name='Normal Map 2',
-        description='The second normal map; none: the Normal Map again (at its own speed)')
+        description='The second normal map; none: the Normal Map again (at its own speed)', update=_scroll_changed)
     bpy.types.Material.pd_scroll_blend = bpy.props.EnumProperty(
         name='Draw', items=SCROLL_BLENDS, default='OPAQUE', update=_scroll_changed,
         description='How the scrolling surface is drawn')
@@ -787,7 +819,7 @@ def _upstream(socket, types):
         if n.name in seen:
             continue
         seen.add(n.name)
-        if n.type in types:
+        if n.type in types and not n.name.startswith(SCROLL_NODE):     # the scroll preview's own nodes: passed
             return n, out
         for inp in n.inputs:
             for l in inp.links:
@@ -881,13 +913,53 @@ def apply_scroll(mat):
     if mat is None or mat.node_tree is None:
         return
     nt = mat.node_tree
+    g = group_node(mat)
+    a_keep = image_node(mat, 'Normal Map') if g is not None else None      # normal map 1 (never a scroll node)
+    blended = g is not None and any(l.from_node.name.startswith(SCROLL_NODE) for l in g.inputs['Normal Map'].links)
     for n in [n for n in nt.nodes if n.name.startswith(SCROLL_NODE)]:
         nt.nodes.remove(n)
-    if not getattr(mat, 'pd_scroll', False) or group_node(mat) is None:
+    if g is not None and 'Scrolling' in g.inputs:
+        g.inputs['Scrolling'].default_value = 1.0 if getattr(mat, 'pd_scroll', False) else 0.0
+    if blended and a_keep is not None and not g.inputs['Normal Map'].is_linked:   # the two maps' blend went away
+        nt.links.new(a_keep.outputs['Color'], g.inputs['Normal Map'])
+    if not getattr(mat, 'pd_scroll', False) or g is None:
         return
     fps = (bpy.context.scene.render.fps / bpy.context.scene.render.fps_base) if bpy.context.scene else 24.0
-    for slot, prop in (('Diffuse', 'pd_scroll_colour'), ('Normal Map', 'pd_scroll_normal_a')):
-        img = image_node(mat, slot)
+    a_img = image_node(mat, 'Normal Map')
+    b_img = None
+    if a_img is not None and a_img.image is not None:
+        # normal map 2 (its own image, else the first one again), scrolled at its own speed: the game lights the
+        # surface with both maps added together (sbtscloud3)
+        b_img = nt.nodes.new('ShaderNodeTexImage')
+        b_img.name = b_img.label = SCROLL_NODE + 'Normal Map 2'
+        b_img.image = getattr(mat, 'pd_scroll_normal_b_image', None) or a_img.image
+        b_img.location = (a_img.location.x, a_img.location.y - 300)
+        try:
+            b_img.image.colorspace_settings.name = 'Non-Color'
+        except (AttributeError, TypeError):
+            pass
+
+        def vec(op, loc, a, b=None, c=None):
+            n = nt.nodes.new('ShaderNodeVectorMath')
+            n.name = n.label = SCROLL_NODE + 'blend %d' % len(nt.nodes)
+            n.operation = op
+            n.location = loc
+            for i, v in enumerate((a, b, c)):
+                if v is None:
+                    continue
+                if isinstance(v, tuple):
+                    n.inputs[i].default_value = v
+                else:
+                    nt.links.new(v, n.inputs[i])
+            return n.outputs['Vector']
+        x, y = a_img.location.x + 300, a_img.location.y - 150
+        na = vec('MULTIPLY_ADD', (x, y), a_img.outputs['Color'], (2.0, 2.0, 2.0), (-1.0, -1.0, -1.0))
+        nb = vec('MULTIPLY_ADD', (x, y - 150), b_img.outputs['Color'], (2.0, 2.0, 2.0), (-1.0, -1.0, -1.0))
+        n = vec('NORMALIZE', (x + 360, y), vec('ADD', (x + 180, y), na, nb))
+        nt.links.new(vec('MULTIPLY_ADD', (x + 540, y), n, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5)), g.inputs['Normal Map'])
+    for slot, prop, img in (('Diffuse', 'pd_scroll_colour', image_node(mat, 'Diffuse')),
+                            ('Normal Map', 'pd_scroll_normal_a', a_img),
+                            ('Normal Map 2', 'pd_scroll_normal_b', b_img)):
         if img is None:
             continue
         uv = nt.nodes.new('ShaderNodeTexCoord')
@@ -1243,31 +1315,53 @@ class PDSTAGE_OT_add_light_layer(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def fix_lighting(o):
+    """Reset a mesh's vertex light: PD_Light made again if it is missing, white everywhere (the alpha, the shine
+    mask, kept), the active and render colour attribute; every PD material of it reading PD_Light again where its
+    Baked Light lost its link. Light maps from Bake Lighting stay. Returns True when the mesh was a mesh."""
+    if o is None or o.type != 'MESH' or o.data.library:
+        return False
+    me = o.data
+    layer = me.color_attributes.get(LIGHT_LAYER)
+    if layer is not None and (layer.domain != 'POINT' and layer.domain != 'CORNER'):
+        me.color_attributes.remove(layer)
+        layer = None
+    if layer is None:
+        ensure_light_layer(o)
+        layer = me.color_attributes.get(LIGHT_LAYER)
+    else:
+        cols = [0.0] * (4 * len(layer.data))
+        layer.data.foreach_get('color', cols)
+        for i in range(0, len(cols), 4):
+            cols[i] = cols[i + 1] = cols[i + 2] = 1.0
+        layer.data.foreach_set('color', cols)
+    me.color_attributes.active_color = layer
+    try:
+        me.color_attributes.render_color_index = me.color_attributes.active_color_index
+    except (AttributeError, TypeError):
+        pass
+    for sl in o.material_slots:
+        mat = sl.material
+        g = group_node(mat) if mat is not None else None
+        if g is not None and 'Baked Light' in g.inputs and not g.inputs['Baked Light'].is_linked:
+            link_attribute(mat, 'Baked Light', LIGHT_LAYER)
+    me.update()
+    return True
+
+
 class PDSTAGE_OT_white_light_layer(bpy.types.Operator):
-    """Set the selected meshes' PD_Light to white (no baked light), when it went black. Bake Lighting fills it again
-    with real light"""
+    """Reset the vertex light of the selected meshes: PD_Light white again (made if missing), the materials reading
+    it. For black or wrongly lit objects; Bake Lighting fills it with real light again"""
     bl_idname = 'pdstage.white_light_layer'
-    bl_label = 'Reset PD_Light to White'
+    bl_label = 'Fix Lighting'
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
-        n = 0
-        for o in {o for o in (context.object, *context.selected_objects) if o is not None and o.type == 'MESH'}:
-            layer = o.data.color_attributes.get(LIGHT_LAYER)
-            if layer is None:
-                n += ensure_light_layer(o)
-                continue
-            # keep the alpha: it is the shine mask
-            cols = [0.0] * (4 * len(layer.data))
-            layer.data.foreach_get('color', cols)
-            for i in range(0, len(cols), 4):
-                cols[i] = cols[i + 1] = cols[i + 2] = 1.0
-            layer.data.foreach_set('color', cols)
-            o.data.update()
-            n += 1
-        self.report({'INFO'}, 'PD_Light set to white on %d object%s' % (n, '' if n == 1 else 's'))
+        obs = {o for o in (context.object, *context.selected_objects) if o is not None}
+        n = sum(fix_lighting(o) for o in obs)
+        self.report({'INFO'}, 'Lighting reset on %d mesh%s' % (n, '' if n == 1 else 'es'))
         return {'FINISHED'}
 
 
@@ -1338,17 +1432,16 @@ class PDSTAGE_PT_material(bpy.types.Panel):
             box.label(text='150 = slow drift, 600 = moving; press Play to preview', icon='INFO')
             box.label(text='No light map, reflection or highlight here', icon='INFO')
         draw_preview_toggle(lay, context)
+        from . import lightbake
+        if glows(mat) and context.object is not None and lightbake.baked_light(context.object) is None:
+            box = lay.box()
+            box.label(text='Glows in the preview: in game only after', icon='LIGHT')
+            box.label(text='Bake Lighting (the glow goes in the light map)')
         ob = context.object
-        if _uses_light_layer(mat) and ob.data.color_attributes.get(LIGHT_LAYER) is None:
-            box = lay.box()
-            box.label(text='This mesh has no PD_Light: shows black here', icon='ERROR')
-            box.label(text='(the game uses white). Bake Lighting, or:')
-            box.operator(PDSTAGE_OT_add_light_layer.bl_idname, icon='ADD')
-        elif _uses_light_layer(mat) and context.mode == 'OBJECT' and light_layer_dark(ob.data):
-            box = lay.box()
-            box.label(text='PD_Light is black on this mesh: it shows', icon='ERROR')
-            box.label(text='black here and in game. Bake Lighting, or:')
-            box.operator(PDSTAGE_OT_white_light_layer.bl_idname, icon='SHADING_SOLID')
+        row = lay.row()
+        row.operator(PDSTAGE_OT_white_light_layer.bl_idname, icon='SHADING_SOLID')
+        if ob is not None and ob.type == 'MESH' and ob.data.color_attributes.get(LIGHT_LAYER) is None:
+            row.label(text='No PD_Light: black', icon='ERROR')
 
         box = lay.box()
         box.label(text='Maps', icon='TEXTURE')

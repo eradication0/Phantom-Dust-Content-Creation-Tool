@@ -30,12 +30,23 @@ CATEGORIES = [('Map', 'Map', ''), ('Character', 'Character', ''), ('Skill', 'Ski
 AGENT = 'phantom-dust-stage-addon'
 
 
-def _token(context):
+def _token_source(context):
+    """(token, where it came from): the add-on preferences first, else the GH_TOKEN / GITHUB_TOKEN environment
+    variable (often set on Linux by other tools, with other permissions)."""
     try:
-        t = context.preferences.addons[__package__].preferences.github_token
+        t = (context.preferences.addons[__package__].preferences.github_token or '').strip()
     except (KeyError, AttributeError):
         t = ''
-    return (t or os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN') or '').strip()
+    if t:
+        return t, 'the add-on preferences'
+    for var in ('GH_TOKEN', 'GITHUB_TOKEN'):
+        if (os.environ.get(var) or '').strip():
+            return os.environ[var].strip(), 'the %s environment variable' % var
+    return '', ''
+
+
+def _token(context):
+    return _token_source(context)[0]
 
 
 def _safe(text):
@@ -293,7 +304,7 @@ class PDSTAGE_OT_release_publish(bpy.types.Operator):
 
     def execute(self, context):
         r = settings(context)
-        token = _token(context)
+        token, src = _token_source(context)
         repo = r.repo.strip().strip('/')
         if repo.startswith('https://github.com/'):
             repo = repo[len('https://github.com/'):]
@@ -332,7 +343,18 @@ class PDSTAGE_OT_release_publish(bpy.types.Operator):
                     pass
                 raise
         except urllib.error.HTTPError as e:
-            self.report({'ERROR'}, 'Publish failed: ' + _error(e))
+            msg = _error(e)
+            if e.code in (401, 403, 404):
+                # the token can't write releases there: a fine-grained token only reaches repositories its owner
+                # owns (a collaborator on someone else's repository needs a classic token), and only with
+                # Contents: read and write; a GH_TOKEN / GITHUB_TOKEN from another tool is used when the
+                # preferences have none
+                msg += ('. The token (from %s) may not create releases on %s. Fix: a fine-grained token whose '
+                        'Resource owner is %s, with %s selected and Repository permissions > Contents: Read and '
+                        'write; or, if the repository belongs to someone else, a classic token with the "repo" '
+                        'scope. Put it in the add-on preferences' % (src, repo, repo.split('/')[0], repo))
+                print('Phantom Dust publish: ' + msg)
+            self.report({'ERROR'}, 'Publish failed: ' + msg)
             return {'CANCELLED'}
         except (urllib.error.URLError, OSError) as e:
             self.report({'ERROR'}, 'Publish failed: %s' % e)

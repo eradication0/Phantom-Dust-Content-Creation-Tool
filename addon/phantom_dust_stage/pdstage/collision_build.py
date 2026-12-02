@@ -123,6 +123,17 @@ def chunk_record(surface_type, verts, tris):
     return struct.pack('<4B2I', surface_type, dat.KIND_MESH, 0x03, 0xFF, len(body) - 0x00, 0) + body
 
 
+def bind_joint(block, joint):
+    """A collision chain whose records follow joint `joint` of the object's model (byte 3 of each record; 0xFF =
+    static). The game's only moving collider, the Refinery container's broken state, has 0 there: its collision
+    moves with the container's animation of joint 0."""
+    out, o = bytearray(block), 0
+    while o < len(out) and out[o] != 0xFF:
+        out[o + 3] = joint & 0xFF
+        o += struct.unpack_from('<I', out, o + 4)[0] + 0xC
+    return bytes(out)
+
+
 def vertex_record(verts, vlist_type=VLIST_TYPE):
     body = b''.join(struct.pack('<3f', *v) for v in verts)
     return struct.pack('<4B2I', vlist_type, dat.KIND_VERTS, 0x03, 0xFF, len(body), 0) + body

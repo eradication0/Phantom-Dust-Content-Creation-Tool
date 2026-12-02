@@ -78,7 +78,7 @@ def game_texture_name(name):
 
 
 def image_levels(img, alpha_scale=1.0, normal_strength=1.0, lightmap_ambient=None, max_size=MAX_TEX,
-                 lightmap_glow=None, tint=(1.0, 1.0, 1.0), alpha_value=None):
+                 lightmap_glow=None, tint=(1.0, 1.0, 1.0), alpha_value=None, lightmap_level=1.0):
     """(width, height, [BGRA bytes per mip, top row first]) for a Blender image (alpha times alpha_scale; a normal
     map's bumps scaled by normal_strength: x and y times the strength, then made unit length again)."""
     w, h = img.size
@@ -92,10 +92,12 @@ def image_levels(img, alpha_scale=1.0, normal_strength=1.0, lightmap_ambient=Non
         # (sun, lamps, bounces; the game adds the stage ambient itself) is stored as is. Alpha 0 (the shader adds the light map once more by its alpha)
         # Light brighter than white (lamps up close: the bake is a float image) goes into the alpha: the shader
         # adds light map x alpha once more on top, untextured, like the campaign's lamp hot spots. Alpha = the
-        # part above white as a share of the stored light (at most 1: up to twice the light, then white).
+        # part above white as a share of the stored light (at most 1: up to twice the light, then white), times
+        # the mesh's texture brightness (lightmap_level, 0-1): added untextured, the full part washed lamps out to
+        # white far wider than the lamp lights its textured surface (the Game Preview draws it the same way)
         raw = px[..., :3].copy()
         px[..., :3] = np.clip(raw, 0.0, 1.0)
-        over = (raw - px[..., :3]).max(axis=-1)
+        over = (raw - px[..., :3]).max(axis=-1) * float(lightmap_level)
         px[..., 3] = np.clip(over / np.maximum(px[..., :3].max(axis=-1), 1e-4), 0.0, 1.0)
         if lightmap_glow is not None and tuple(lightmap_glow.size) == (w, h):
             # glow (Emission Map): the shader adds light map x alpha on top, so where something glows the light
@@ -399,15 +401,16 @@ class Textures:
         self.auto_total = total
         return n, halved
 
-    def lightmap(self, img, ambient, glow=None):
-        """A baked light map (lightbake PDLight_ image) as a new texture, see image_levels. Its pixels are made in
-        finish_lightmaps(), which fits all light maps into the light map budget."""
-        key = ('lightmap', img.name, tuple(round(x, 3) for x in ambient), glow.name if glow else None)
+    def lightmap(self, img, ambient, glow=None, level=1.0):
+        """A baked light map (lightbake PDLight_ image) as a new texture, see image_levels (level: the mesh's texture
+        brightness, which weights the light above white). Its pixels are made in finish_lightmaps(), which fits all
+        light maps into the light map budget."""
+        key = ('lightmap', img.name, tuple(round(x, 3) for x in ambient), glow.name if glow else None, round(level, 3))
         if key not in self.key:
             self.key[key] = ('new', len(self.new))
             t = dict(name='pdlm%04d' % len(self.new), width=0, height=0, levels=[])
             self.new.append(t)
-            self.lightmaps.append((t, img, ambient, glow))
+            self.lightmaps.append((t, img, ambient, glow, level))
         return self.key[key]
 
     def finish_lightmaps(self, budget_bytes):
@@ -417,7 +420,7 @@ class Textures:
             return 0
         per_px = 1                                                   # always DXT5 (see __init__)
         sizes = [min(MAX_TEX, 1 << int(math.floor(math.log2(max(1, min(img.size[0], img.size[1]))))))
-                 for _t, img, _a, _g in self.lightmaps]
+                 for _t, img, _a, _g, _l in self.lightmaps]
         cost = lambda z: z * z * per_px * 4 // 3                     # with the mip levels
         shrunk = set()
         while sum(cost(z) for z in sizes) > budget_bytes:
@@ -426,11 +429,12 @@ class Textures:
                 break
             sizes[k] //= 2
             shrunk.add(k)
-        for (t, img, ambient, glow), z in zip(self.lightmaps, sizes):
-            w, h, levels = image_levels(img, lightmap_ambient=ambient, max_size=z, lightmap_glow=glow)
+        for (t, img, ambient, glow, level), z in zip(self.lightmaps, sizes):
+            w, h, levels = image_levels(img, lightmap_ambient=ambient, max_size=z, lightmap_glow=glow,
+                                        lightmap_level=level)
             t.update(width=w, height=h, levels=levels)
             t.update(compress(levels, w, h))                         # DXT5: keeps the alpha at 0
-        self.lightmap_bytes = sum(sum(len(l) for l in t['levels']) for t, _i, _a, _g in self.lightmaps)
+        self.lightmap_bytes = sum(sum(len(l) for l in t['levels']) for t, _i, _a, _g, _l in self.lightmaps)
         return len(shrunk)
 
     def flat_normal(self):
@@ -570,7 +574,8 @@ def mesh_parts(depsgraph, ob, matrix, scale, textures, stats, parts=None):
             light = lightbake.baked_light(ob)
             if light is not None and me.uv_layers.get(lightbake.UV_NAME) is not None and uvl is not None:
                 lm_uv = me.uv_layers[lightbake.UV_NAME]
-                lm_ref = textures.lightmap(light, lightbake.game_ambient(bpy.context.scene), lightbake.baked_glow(ob))
+                lm_ref = textures.lightmap(light, lightbake.game_ambient(bpy.context.scene), lightbake.baked_glow(ob),
+                                           lightbake.texture_level(ob))
         game_lm = False
         if lm_ref is None and uvl is not None and me.uv_layers.get('PD_LightUV') is not None and any(
                 s.material is not None and str(s.material.get('pd_game_shader', '')).startswith('lbts')
@@ -597,8 +602,10 @@ def mesh_parts(depsgraph, ob, matrix, scale, textures, stats, parts=None):
             return shade_cache[0]
 
         def lightbake_keeps(m):
+            # a normal map / shine keeps its own shader with the bake as shade, unless lamps light the mesh beyond
+            # the sun (the shade can only darken: lamps would be lost); then it is light-mapped
             from . import lightbake
-            return lightbake.keeps_detail(m)
+            return lightbake.keeps_detail(m) and not lightbake.extra_light(ob, bpy.context.scene)
 
         legacy_col = me.color_attributes.get(LIGHT_LAYER) or me.color_attributes.active_color
         legacy_read = _corner_reader(me, ('attr', legacy_col.name, 'RGB')) if legacy_col is not None else None

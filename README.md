@@ -26,6 +26,23 @@ files (`stNN.dat` and `stNN.alr`) and can install them for you.
 
 Skill animations/projectiles are planned later.
 
+## What's new in 1.6.0
+
+- **Moving objects**: two new object types, **Always Animate** (moves all the time) and **Break to Animate** (stands
+  still until it is broken, then plays its animation). Animate them with ordinary Blender keyframes (location,
+  rotation); their collision moves with them. Needs a Phantom Dust: Rebirth build with the moving-objects patch.
+- **Fast keyframe export**: moving objects are sampled only where their motion curves, not every 2 frames across
+  the whole action; two keyframes minutes apart export instantly instead of taking minutes.
+- **Add at 3D cursor in categories**: Misc (Jump Pad, Steam Pipe VFX, Restriction Wall), Breakables (Inertia,
+  Fall Down, Collider) and Animateables (Always Animate, Break to Animate). The old Breakable Box is gone.
+- **Jump pads**: a viewport gizmo shows how high a pad launches the character, and a checkbox adds the purple
+  particle effect around it.
+- **Fix Lighting** button, always available in the panel.
+- **Baking**: point lights are baked into the light maps again (broken by the normal-map update).
+- **Collider objects** keep their collider look; they no longer get their surface texture back.
+- **Game Preview** closer to the game: scrolling textures, glow and real-time lights match the baked look.
+- **Publish**: clearer error when the GitHub token can't create releases on the mod's repository.
+
 ## What's new in 1.5.1
 
 - **Show Baked Lighting keeps material slots**: each slot's link (Data / Object) and Object-level material are saved

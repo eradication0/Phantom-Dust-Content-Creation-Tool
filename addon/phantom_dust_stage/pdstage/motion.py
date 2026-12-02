@@ -158,3 +158,128 @@ def joint_local(node, track=None, time=0.0):
 def frames_of(track):
     """Every key frame of a track (all channels), sorted."""
     return sorted({k[0] for ch in ('T', 'R', 'S') for k in track[ch]})
+
+
+# ---------------------------------------------------------------- keyed objects (moving objects)
+
+MAX_FRAME = 65535                 # rotation keys hold their frame in a u16
+
+
+def _quat_angle(a, b):
+    d = abs(sum(x * y for x, y in zip(a, b)))
+    return 2.0 * math.acos(min(1.0, d))
+
+
+def euler_near(m, prev):
+    """matrix_euler_near, choosing between the two Euler triples of one rotation ((x, y, z) and (x + pi, pi - y,
+    z + pi), each angle within -pi..pi) the one nearer the previous key: keys that turn smoothly."""
+    a = matrix_euler_near(m, prev)
+    if prev is None:
+        return a
+    w = lambda v: math.atan2(math.sin(v), math.cos(v))
+    b = (w(a[0] + math.pi), w(math.pi - a[1]), w(a[2] + math.pi))
+    dist = lambda e: sum(abs(w(e[i] - prev[i])) for i in range(3))
+    return a if dist(a) <= dist(b) else b
+
+
+def thin_keys(track, tol_t=0.3, tol_r=0.004):
+    """The track with the keys left out that the game's own interpolation (linear, slerp) gives back from their
+    neighbours within tol_t (game units) / tol_r (radians): a sampled animation keeps only the keys it needs.
+    Rotation keys turned into quaternions once (they were converted again for every check)."""
+    out = dict(track)
+    for ch in ('T', 'R', 'S'):
+        keys = list(track[ch])
+        if len(keys) <= 2:
+            continue
+        quats = [euler_quat(*k[1:4]) for k in keys] if ch == 'R' else None
+
+        def off(ia, ic, im):
+            a, c, m = keys[ia], keys[ic], keys[im]
+            tm = (m[0] - a[0]) / ((c[0] - a[0]) or 1.0)
+            if ch == 'R':
+                return _quat_angle(slerp(quats[ia], quats[ic], tm), quats[im]) > tol_r
+            return any(abs(a[i] + (c[i] - a[i]) * tm - m[i]) > tol_t for i in (1, 2, 3))
+
+        kept = [0]
+        for k in range(1, len(keys) - 1):
+            ia = kept[-1]
+            bad = ch == 'R' and _quat_angle(quats[ia], quats[k + 1]) > 2.0
+            # every left-out key between the last kept one and the next must still be met
+            for im in range(ia + 1, k + 1):
+                if bad:
+                    break
+                bad = off(ia, k + 1, im)
+            if bad:
+                kept.append(k)
+        kept.append(len(keys) - 1)
+        out[ch] = [keys[i] for i in kept]
+    return out
+
+
+def matrix_quat(m):
+    """Quaternion (w, x, y, z) of the rotation part of a 4x4 (nested lists, column vectors)."""
+    tr = m[0][0] + m[1][1] + m[2][2]
+    if tr > 0:
+        s = math.sqrt(tr + 1.0) * 2
+        return (0.25 * s, (m[2][1] - m[1][2]) / s, (m[0][2] - m[2][0]) / s, (m[1][0] - m[0][1]) / s)
+    if m[0][0] > m[1][1] and m[0][0] > m[2][2]:
+        s = math.sqrt(1.0 + m[0][0] - m[1][1] - m[2][2]) * 2
+        return ((m[2][1] - m[1][2]) / s, 0.25 * s, (m[0][1] + m[1][0]) / s, (m[0][2] + m[2][0]) / s)
+    if m[1][1] > m[2][2]:
+        s = math.sqrt(1.0 + m[1][1] - m[0][0] - m[2][2]) * 2
+        return ((m[0][2] - m[2][0]) / s, (m[0][1] + m[1][0]) / s, 0.25 * s, (m[1][2] + m[2][1]) / s)
+    s = math.sqrt(1.0 + m[2][2] - m[0][0] - m[1][1]) * 2
+    return ((m[1][0] - m[0][1]) / s, (m[0][2] + m[2][0]) / s, (m[1][2] + m[2][1]) / s, 0.25 * s)
+
+
+def adaptive_frames(pose, f0, f1, keyed=(), step=2, tol_t=0.15, tol_r=0.002):
+    """The frames to sample a keyed object at: f0, f1 and its keyframes, then each span cut in half (at whole frames)
+    for as long as the game's interpolation between its ends (linear, slerp) misses the pose at a quarter, half or
+    three quarters of it by more than tol_t / tol_r (half thin_keys' tolerances, so thinning still has room); spans
+    of `step` frames or less are not cut. pose(f): the 4x4 game-space matrix at frame f. Two keys minutes apart
+    with a straight line between them: 3 samples, where every-2-frames sampling took thousands."""
+    def check(a, b):
+        ga, gb = pose(a), pose(b)
+        qa, qb = matrix_quat(ga), matrix_quat(gb)
+        if _quat_angle(qa, qb) > 2.0:      # more than ~115 degrees between the ends: slerp could go the short way
+            return False
+        for u in (0.25, 0.5, 0.75):
+            f = a + (b - a) * u
+            gm = pose(f)
+            if any(abs(ga[i][3] + (gb[i][3] - ga[i][3]) * u - gm[i][3]) > tol_t for i in range(3)):
+                return False
+            if _quat_angle(slerp(qa, qb, u), matrix_quat(gm)) > tol_r:
+                return False
+        return True
+
+    edges = sorted({float(f0), float(f1)} | {float(f) for f in keyed if f0 <= f <= f1})
+    out = set(edges)
+    stack = list(zip(edges, edges[1:]))
+    while stack:
+        a, b = stack.pop()
+        if b - a <= step or check(a, b):
+            continue
+        m = float(round((a + b) / 2))
+        if m <= a or m >= b:
+            continue
+        out.add(m)
+        stack += [(a, m), (m, b)]
+    return sorted(out)
+
+
+def looped(track, cycle, max_frame=MAX_FRAME):
+    """The track repeated every `cycle` frames up to max_frame (the game plays an object's animation once and holds
+    its last frame: a loop is the cycle written again and again, 18 minutes at 60 fps). A cycle's end key is the
+    next cycle's start."""
+    cycle = float(cycle)
+    n = max(1, int(max_frame // cycle))
+    out = dict(track, length=float(n * cycle), T=[], R=[], S=[])
+    for ch in ('T', 'R', 'S'):
+        for k in range(n):
+            for key in track[ch]:
+                if key[0] >= cycle and k < n - 1:
+                    continue
+                f = key[0] + k * cycle
+                if f <= max_frame:
+                    out[ch].append((f,) + tuple(key[1:]))
+    return out

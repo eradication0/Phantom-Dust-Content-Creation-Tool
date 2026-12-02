@@ -285,7 +285,17 @@ class PDSTAGE_PT_collection(bpy.types.Panel):
                 if not info[2]:
                     col.label(text='Not usable as a normal breakable', icon='BLANK1')
             states = objects_build.PRESETS[c.pd_preset][3]
-            destructible = cat == 2 or 'B' in states                        # category 2 = breakable objects
+            moving = (cat, typ) in objects_build.MOVING
+            destructible = (cat == 2 or 'B' in states) and not moving       # category 2 = breakable objects
+            if moving:
+                lay.prop(c, 'pd_anim_loop')
+                if (cat, typ) != (2, 60):
+                    lay.prop(c, 'pd_hits')
+                    lay.prop(c, 'pd_break_sound')
+                col = lay.box().column(align=True)
+                col.label(text='Animation: the object\'s own keyframes, from the', icon='ANIM')
+                col.label(text='first to the last frame of its action (1 frame', icon='BLANK1')
+                col.label(text='= 1 game frame). It stands where frame one has it.', icon='BLANK1')
             if destructible:
                 if c.pd_preset not in ('EVENT_PROP', 'BRIDGE_SECTION', 'FALLING_BRIDGE'):
                     lay.prop(c, 'pd_hits')
@@ -303,6 +313,7 @@ class PDSTAGE_PT_collection(bpy.types.Panel):
             if c.pd_preset == 'JUMP_PAD':
                 lay.prop(c, 'pd_jump_power')
                 lay.prop(c, 'pd_pad_visible')
+                lay.prop(c, 'pd_pad_effect')
             draw_surface(lay, c, 'Collider surface')
             col = lay.column(align=True)
             col.label(text='Every mesh here is one placement: copy it as often')
@@ -578,6 +589,14 @@ def register():
         name='Visible pad', default=False, update=_pad_visible_update,
         description='Export the pad\'s mesh as a visible model. Off: an invisible trigger to walk into (the mesh '
                     'only sets where it is), like the game\'s own pads')
+    bpy.types.Collection.pd_pad_effect = BoolProperty(
+        name='Purple particles', default=True,
+        description='The game\'s own jump pad effect on every pad: the rising purple particles and the pad\'s hum '
+                    '(copied from the game\'s pads, the same in every map)')
+    bpy.types.Collection.pd_anim_loop = BoolProperty(
+        name='Loop', default=True,
+        description='Play the animation again and again (about 18 minutes of it is written). Off: once, then it '
+                    'holds its last frame')
     bpy.types.Collection.pd_hits = bpy.props.IntProperty(
         name='Hits to break', default=1, min=1, max=255, description='Hits it takes before it breaks')
     bpy.types.Collection.pd_damage = bpy.props.IntProperty(
@@ -693,7 +712,7 @@ def unregister():
 
 SCENE_PROPS = ('pd_char_ambient', 'pd_char_light', 'pd_stage_ambient', 'pd_stage_light', 'pd_sun', 'pd_light_custom',
                'pd_game_preview', 'pd_imported', 'pd_scale', 'pd_game_original')
-COLLECTION_PROPS = ('pd_behaviour', 'pd_break_sound', 'pd_piece_sound', 'pd_effect', 'pd_damage', 'pd_hits', 'pd_pieces_hurt', 'pd_pad_visible', 'pd_jump_power', 'pd_debris_stays', 'pd_preset',
+COLLECTION_PROPS = ('pd_behaviour', 'pd_anim_loop', 'pd_pad_effect', 'pd_break_sound', 'pd_piece_sound', 'pd_effect', 'pd_damage', 'pd_hits', 'pd_pieces_hurt', 'pd_pad_visible', 'pd_jump_power', 'pd_debris_stays', 'pd_preset',
                     'pd_category', 'pd_type',
                     'pd_surface_pick', 'pd_surface', 'pd_collide', 'pd_role')
 OBJECT_PROPS = ('pd_surface_pick', 'pd_surface')

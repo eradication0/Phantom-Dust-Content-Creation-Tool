@@ -541,7 +541,7 @@ def model_digests(inp, texture_budget_mb=24, lightmap_budget_mb=16):
     their models and placements; effect models of other maps)."""
     from . import roundtrip
     textures = inp['textures']
-    lightmaps = {id(t): (img, amb, glow) for t, img, amb, glow in textures.lightmaps}
+    lightmaps = {id(t): (img, amb, glow, level) for t, img, amb, glow, level in textures.lightmaps}
     out = {}
     for slot in (0, 1, 2):
         model = inp['replace'].get(slot)
@@ -549,7 +549,8 @@ def model_digests(inp, texture_budget_mb=24, lightmap_budget_mb=16):
         for i in sorted(_new_texture_refs(model, set())):
             t = inp['vis_textures'][i] if i < len(inp['vis_textures']) else None
             lm = lightmaps.get(id(textures.new[i])) if i < len(textures.new) else None
-            used.append((t, None if lm is None else (_image_digest(lm[0]), lm[1], lm[2] and _image_digest(lm[2]))))
+            used.append((t, None if lm is None else (_image_digest(lm[0]), lm[1], lm[2] and _image_digest(lm[2]),
+                                                       round(lm[3], 3))))
         out['visual_%d' % slot] = roundtrip.digest(
             model, used, inp['casters'] if slot == 0 else None, inp['sky'] if slot == 2 else None, inp['compress'],
             inp['background_and_sky'], inp['shadows'], texture_budget_mb, lightmap_budget_mb)
@@ -1213,7 +1214,7 @@ def export_models(context, game_original_alr, out_alr_path, scale, background_an
         report.append('%d light maps, %.1f MB%s' % (len(textures.lightmaps), textures.lightmap_bytes / 1048576.0,
                                                    ' (%d made smaller to fit %d MB)' % (shrunk, lightmap_budget_mb)
                                                    if shrunk else ''))
-    lm_ids = {id(t) for t, _i, _a, _g in textures.lightmaps}
+    lm_ids = {id(t) for t, _i, _a, _g, _l in textures.lightmaps}
     squeezed, halved = textures.finish(int(texture_budget_mb * 1024 * 1024), skip=lm_ids)
     if squeezed:
         report.append('%d biggest textures compressed to fit %d MB' % (squeezed, texture_budget_mb))

@@ -232,6 +232,10 @@ def _crate_material():
 
 
 SPAWN_ITEMS = [
+    ('MOVE_ALWAYS', 'Always Animate', 'A platform that circles and turns from the start of the map, players '
+                                            'riding along (type 2-60, keyframes; needs Phantom Dust: Rebirth)'),
+    ('MOVE_BREAK', 'Break to Animate', 'A platform that starts circling and turning once hit '
+                                              '(type 2-61, keyframes; needs Phantom Dust: Rebirth)'),
     ('BREAK_INERTIA', 'Inertia Breakable', 'A box whose 8 break_ pieces fly along the hit, roll a little and fade '
                                            'after about 5 s (type 2-18, the longest of its kind)'),
     ('BREAK_FALL', 'Fall Down Breakable', 'A box whose 8 break_ pieces fall straight down and fade after about 3 s '
@@ -240,10 +244,16 @@ SPAWN_ITEMS = [
                                              'stays a few seconds and fades (type 2-29, the longest of its kind)'),
     ('JUMP_PAD', 'Jump Pad', 'A jump pad (Objects > Jump Pad)'),
     ('RESTRICTED', 'Restriction Wall', 'An invisible wall that keeps players in (Colliders, surface 10)'),
-    ('BREAKABLE', 'Breakable Box', 'A box that breaks into 8 pieces, with its collider (Objects)'),
-    ('STEAM', 'Steam Pipe', 'A steam pipe effect (Effects > Steam Pipe)'),
+    ('STEAM', 'Steam Pipe VFX', 'A steam pipe effect (Effects > Steam Pipe)'),
     ('SHADOW_BOX', 'Shadow Caster', 'A quad that casts real-time character shadows in game (ShadowCasters): '
                                    'press Stretch/Fix Shadow Casters to stretch it along the Sun'),
+]
+
+
+SPAWN_GROUPS = [
+    ('Misc', ('JUMP_PAD', 'STEAM', 'RESTRICTED', 'SHADOW_BOX')),
+    ('Breakables', ('BREAK_INERTIA', 'BREAK_FALL', 'BREAK_COLLIDER')),
+    ('Animateables', ('MOVE_ALWAYS', 'MOVE_BREAK')),
 ]
 
 
@@ -288,6 +298,36 @@ def _spawn_breakable(scene, at, coll_name, preset, collider=False):
     return ob
 
 
+def _spawn_moving(scene, at, coll_name, preset):
+    """A 4 x 4 x 0.5 m platform (Objects > coll_name) keyed to go round a 3 m circle and turn once in 240 frames
+    (linear keys every 10 frames, as the game interpolates them: the preview matches the game). Its own mesh is
+    its collider."""
+    import math
+    objs = _role_collection(scene, 'OBJECTS', 'Objects')
+    tc = bpy.data.collections.get(coll_name)
+    if tc is None or tc.name not in objs.children:
+        tc = _collection(scene, coll_name, objs)
+    tc.pd_preset = preset
+    tc.pd_hits = 1
+    ob = bpy.data.objects.new(coll_name, _box_mesh(coll_name, (4.0, 4.0, 0.5), (0, 0, 0.25), _crate_material()))
+    ob.hide_render = True
+    tc.objects.link(ob)
+    ob.rotation_mode = 'XYZ'
+    from .stage_extras import new_action, set_curve
+    act, cb = new_action('PD Move: ' + ob.name, [ob], ob.name)
+    n, r = 240, 3.0
+    frames = list(range(1, n + 2, 10))
+    angle = [2 * math.pi * (f - 1) / n for f in frames]
+    loc = [(at.x + r * math.sin(a), at.y + r - r * math.cos(a), at.z) for a in angle]
+    for i in range(3):
+        set_curve(cb, 'location', i, frames, [p[i] for p in loc])
+    set_curve(cb, 'rotation_euler', 2, frames, angle)
+    act.use_frame_range = True
+    act.frame_start, act.frame_end = 1.0, float(n + 1)
+    ob.location = loc[0]
+    return ob
+
+
 class PDSTAGE_OT_spawn_example(bpy.types.Operator):
     """Add a ready-made example at the 3D cursor, in the right collection with its settings"""
     bl_idname = 'pdstage.spawn_example'
@@ -325,11 +365,17 @@ class PDSTAGE_OT_spawn_example(bpy.types.Operator):
             walls.objects.link(ob)
             from . import restricted
             restricted.refresh(scene)
-        elif self.kind in ('BREAKABLE', 'BREAK_INERTIA', 'BREAK_FALL', 'BREAK_COLLIDER'):
-            name, preset = {'BREAKABLE': ('Pieces Fly', 'CRUMBLE'), 'BREAK_INERTIA': ('Inertia Breakable', 'BREAK_TOUCH'),
+        elif self.kind in ('BREAK_INERTIA', 'BREAK_FALL', 'BREAK_COLLIDER'):
+            name, preset = {'BREAK_INERTIA': ('Inertia Breakable', 'BREAK_TOUCH'),
                             'BREAK_FALL': ('Fall Down Breakable', 'COLLAPSING_FLOOR'),
                             'BREAK_COLLIDER': ('Collider Breakable', 'DEBRIS_FALLS')}[self.kind]
             ob = _spawn_breakable(scene, at, name, preset, collider=self.kind == 'BREAK_COLLIDER')
+        elif self.kind in ('MOVE_ALWAYS', 'MOVE_BREAK'):
+            name, preset = {'MOVE_ALWAYS': ('Always Animate', 'ALWAYS_ANIMATE'),
+                            'MOVE_BREAK': ('Break to Animate', 'BREAK_ANIMATE')}[self.kind]
+            ob = _spawn_moving(scene, at, name, preset)
+            if scene.frame_end < 241:
+                scene.frame_end = 241
         elif self.kind == 'SHADOW_BOX':
             casters = _role_collection(scene, 'SHADOWS', 'ShadowCasters')
             me = bpy.data.meshes.new('ShadowCaster')          # one quad facing up: Stretch makes the volume
@@ -390,7 +436,9 @@ def set_broken_parts_hidden(context, hide):
 
 def collider_display_objects(scene):
     """Mesh objects drawn as collision wireframes: named collider_..., or anywhere under a Colliders collection."""
-    out = {o.name: o for o in scene.objects if o.type == 'MESH' and o.name.startswith(COLLIDER_PREFIX)}
+    from .objects_import import part_kind
+    out = {o.name: o for o in scene.objects if o.type == 'MESH' and
+           (o.name.lower().startswith(COLLIDER_PREFIX) or str(part_kind(o) or '').startswith('collider'))}
     for c in exporter.collections_with_role(scene, 'COLLIDERS'):
         for o in c.all_objects:
             if o.type == 'MESH':
@@ -408,18 +456,21 @@ def style_colliders(scene):
     shadows = [o for c in exporter.collections_with_role(scene, 'SHADOWS') for o in c.all_objects if o.type == 'MESH']
     for objs, colour in ((collider_display_objects(scene), COLLIDER_COLOUR), (shadows, SHADOW_COLOUR)):
         for o in objs:
-            if o.display_type != 'WIRE':
-                o.display_type = 'WIRE'
-                changed = True
-            if any(abs(a - b) > 1e-3 for a, b in zip(o.color, colour)):
-                o.color = colour
-                changed = True
-    if changed:
-        for screen in bpy.data.screens:
-            for area in screen.areas:
-                for space in area.spaces:
-                    if space.type == 'VIEW_3D' and space.shading.wireframe_color_type != 'OBJECT':
-                        space.shading.wireframe_color_type = 'OBJECT'
+            try:                                      # one object that can't change (linked) stops no others
+                if o.display_type != 'WIRE':
+                    o.display_type = 'WIRE'
+                    changed = True
+                if any(abs(a - b) > 1e-3 for a, b in zip(o.color, colour)):
+                    o.color = colour
+                    changed = True
+            except (AttributeError, RuntimeError, ReferenceError):
+                pass
+    # every 3D view (also ones opened later or in another workspace) colours wires by object
+    for screen in bpy.data.screens:
+        for area in screen.areas:
+            for space in area.spaces:
+                if space.type == 'VIEW_3D' and space.shading.wireframe_color_type != 'OBJECT':
+                    space.shading.wireframe_color_type = 'OBJECT'
     return changed
 
 
@@ -644,12 +695,16 @@ class PDSTAGE_PT_sidebar(bpy.types.Panel):
         col.operator('pdstage.make_all_materials', icon='MATERIAL')
         col = lay.column(align=True)
         col.label(text='Add at 3D cursor')
-        grid = col.grid_flow(columns=2, align=True)
-        for k, name, _d in SPAWN_ITEMS:
-            icon = {'JUMP_PAD': 'TRIA_UP_BAR', 'RESTRICTED': 'CANCEL', 'BREAKABLE': 'MOD_EXPLODE', 'STEAM': 'SHADERFX',
-                    'BREAK_INERTIA': 'MOD_PHYSICS', 'BREAK_FALL': 'SORT_ASC', 'BREAK_COLLIDER': 'MESH_PLANE',
-                    'RT_LIGHT': 'LIGHT_POINT', 'SHADOW_BOX': 'MOD_MASK'}[k]
-            grid.operator(PDSTAGE_OT_spawn_example.bl_idname, text=name, icon=icon).kind = k
+        names = {k: n for k, n, _d in SPAWN_ITEMS}
+        icons = {'MOVE_ALWAYS': 'ANIM', 'MOVE_BREAK': 'PLAY', 'JUMP_PAD': 'TRIA_UP_BAR', 'RESTRICTED': 'CANCEL',
+                 'STEAM': 'SHADERFX', 'BREAK_INERTIA': 'MOD_PHYSICS', 'BREAK_FALL': 'SORT_ASC',
+                 'BREAK_COLLIDER': 'MESH_PLANE', 'SHADOW_BOX': 'MOD_MASK'}
+        for title, kinds in SPAWN_GROUPS:
+            box = col.box()
+            box.label(text=title)
+            grid = box.grid_flow(columns=2, align=True)
+            for k in kinds:
+                grid.operator(PDSTAGE_OT_spawn_example.bl_idname, text=names[k], icon=icons[k]).kind = k
         parts = broken_parts(s)
         shown = any(not _hidden(o) for o in parts)
         col.operator(PDSTAGE_OT_toggle_broken_parts.bl_idname,
@@ -662,6 +717,7 @@ class PDSTAGE_PT_sidebar(bpy.types.Panel):
         col.label(text='2. Light')
         from . import lightbake
         lightbake.draw(col, context)
+        col.operator('pdstage.white_light_layer', icon='SHADING_SOLID')
         pd_material.draw_preview_toggle(lay, context)
         row = lay.row(align=True)
         if s.pd_sky_custom:
