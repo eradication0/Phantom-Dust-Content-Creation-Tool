@@ -447,6 +447,7 @@ def collider_display_objects(scene):
 
 
 SHADOW_COLOUR = (0.65, 0.35, 1.0, 1.0)      # purple: shadow casters
+WIRE_STYLED = 'pd_wire_styled'              # set on objects style_colliders draws as wireframes
 
 
 def style_colliders(scene):
@@ -454,8 +455,10 @@ def style_colliders(scene):
     Only touches what differs, so it is cheap to run after every change."""
     changed = False
     shadows = [o for c in exporter.collections_with_role(scene, 'SHADOWS') for o in c.all_objects if o.type == 'MESH']
+    styled = set()
     for objs, colour in ((collider_display_objects(scene), COLLIDER_COLOUR), (shadows, SHADOW_COLOUR)):
         for o in objs:
+            styled.add(o.name)
             try:                                      # one object that can't change (linked) stops no others
                 if o.display_type != 'WIRE':
                     o.display_type = 'WIRE'
@@ -463,8 +466,26 @@ def style_colliders(scene):
                 if any(abs(a - b) > 1e-3 for a, b in zip(o.color, colour)):
                     o.color = colour
                     changed = True
-            except (AttributeError, RuntimeError, ReferenceError):
+                if not o.get(WIRE_STYLED):
+                    o[WIRE_STYLED] = True
+            except (AttributeError, RuntimeError, ReferenceError, TypeError):
                 pass
+    # an object that is no longer a collider or shadow caster (moved to Visuals, renamed, ...) is drawn solid again.
+    # Only wireframes this function made: marked, or (older files) still in its green / purple.
+    for o in scene.objects:
+        if o.type != 'MESH' or o.name in styled or o.display_type != 'WIRE':
+            continue
+        try:
+            ours = o.get(WIRE_STYLED) or any(all(abs(a - b) <= 1e-3 for a, b in zip(o.color, c))
+                                             for c in (COLLIDER_COLOUR, SHADOW_COLOUR))
+            if ours:
+                o.display_type = 'TEXTURED'
+                o.color = (1.0, 1.0, 1.0, 1.0)
+                if WIRE_STYLED in o:
+                    del o[WIRE_STYLED]
+                changed = True
+        except (AttributeError, RuntimeError, ReferenceError, TypeError):
+            pass
     # every 3D view (also ones opened later or in another workspace) colours wires by object
     for screen in bpy.data.screens:
         for area in screen.areas:
@@ -588,10 +609,22 @@ def _triangle_count(objects):
 
 
 # Objects: the game keeps the placement count as a 16-bit number and allocates the objects for it (no fixed table
-# found). No hard limit is known; these are the most any game map uses (Lost Palace: 152 breakables in one layout,
-# Storm Refinery: 269 placements). Above them it is untested.
+# found). The most any game map uses: Lost Palace 152 breakables in one layout, Storm Refinery 269 placements.
 DESTRUCTIBLE_GUIDE = 152
 PLACEMENT_GUIDE = 269
+
+# The game's stage limits (2017 PC port / Rebirth), measured with one-variable test maps ("Stage (map) limits of
+# the original engines", 2026-12-02/03; project doc claude/DEBRIS_GRID_LIMIT.md for the grid):
+LIMITS = dict(
+    placements=65535,          # placed objects: a 16-bit count, no cap found
+    grid=262143,               # debris grid cells (30 x 20 x 30 over the collision bounds) with flags 3 chunks
+    md00=120,                  # stage model list (MD00) pairs a stage may use (the table's other 24 are st00's)
+    spawns=4,                  # start points per group: only the first 4 are ever used
+    textures=1025,             # textures in one .alr: 1,025 tested (32,767 by code)
+    materials=1025,            # materials: 1,025 tested (65,535 by code)
+    draws=4001,                # draws: 4,001 tested (65,535 by code)
+    alr=26083328,              # .alr file: the game's own slot, the only size nothing else shares memory with
+)
 
 
 def object_counts(scene):
@@ -611,6 +644,76 @@ def object_counts(scene):
                 c = tuple(o['pd_class'])[0] if o.get('pd_class') else cat
                 breakable += 1 if c == 2 else 0
     return placed, breakable
+
+
+_LIMIT_CACHE = {}
+
+
+def map_limits(scene):
+    """The figures the sidebar compares with the game's limits (LIMITS), worked out at most once a second (the
+    sidebar redraws often): debris grid cells and whether the collision is centred (from the colliders' bounding
+    boxes), stage model slots, spawns per layout, materials, textures and draws of the stage model."""
+    import time
+    now = time.time()
+    hit = _LIMIT_CACHE.get(scene.name)
+    if hit is not None and now - hit[0] < 1.0:
+        return hit[1]
+    out = dict(grid=None, offset=None, off_limit=None)
+    unit = float(getattr(scene, 'pd_scale', 0.1) or 0.1)
+    lo, hi = [float('inf')] * 3, [float('-inf')] * 3
+    from mathutils import Vector
+    for o in collider_meshes(scene):
+        mw = o.matrix_world
+        for c in o.bound_box:
+            p = mw @ Vector(c)
+            g = (p.x / unit, p.z / unit, p.y / unit)             # game axes (convert.to_game): y up
+            for k in range(3):
+                lo[k] = min(lo[k], g[k])
+                hi[k] = max(hi[k], g[k])
+    if lo[0] <= hi[0]:
+        size = [hi[k] - lo[k] for k in range(3)]
+        out['grid'] = (int(size[0] / 30) + 2) * (int(size[1] / 20) + 2) * (int(size[2] / 30) + 2)
+        out['size'] = size
+        # collision tree: the root sits at min + max (twice the centre) in x, z with radius R = the x-z diagonal; a
+        # chunk (centre p, radius r) registers when (R - r)^2 > |p - root|^2. The stage chunks are 1/16 of the
+        # bounds: the corner chunks are the first to drop out when the map is off-centre.
+        root = (lo[0] + hi[0], lo[2] + hi[2])
+        big_r = math.hypot(size[0], size[2])
+        cx, cz = size[0] / 16.0, size[2] / 16.0
+        r = math.hypot(cx, cz) / 2.0
+        worst = 0.0
+        for x in (lo[0] + cx / 2, hi[0] - cx / 2):
+            for z in (lo[2] + cz / 2, hi[2] - cz / 2):
+                worst = max(worst, math.hypot(x - root[0], z - root[1]))
+        out['centred'] = worst < big_r - r
+        out['offset'] = math.hypot((lo[0] + hi[0]) / 2.0, (lo[2] + hi[2]) / 2.0)
+    md = None
+    try:
+        from . import stage_extras
+        slots = stage_extras.gather_md00(scene, unit)
+        if slots:
+            md = max(stage_extras.STAGE_SLOTS, max(slots) + 1)
+    except Exception:
+        pass
+    out['md00'] = md
+    most = 0
+    for sp in exporter.collections_with_role(scene, 'SPAWNS'):
+        for lc in sp.children:
+            most = max(most, len(exporter._spawn_objects(lc)))
+    out['spawns'] = most
+    mats, imgs, draws = set(), set(), 0
+    for o in stage_meshes(scene):
+        used = {sl.material for sl in o.material_slots if sl.material is not None}
+        draws += max(1, len(used))
+        for m in used:
+            mats.add(m.name)
+            if m.use_nodes and m.node_tree is not None:
+                for n in m.node_tree.nodes:
+                    if n.type == 'TEX_IMAGE' and n.image is not None:
+                        imgs.add(n.image.name)
+    out.update(materials=len(mats), textures=len(imgs), draws=draws)
+    _LIMIT_CACHE[scene.name] = (now, out)
+    return out
 
 
 def collider_meshes(scene):
@@ -705,6 +808,8 @@ class PDSTAGE_PT_sidebar(bpy.types.Panel):
             grid = box.grid_flow(columns=2, align=True)
             for k in kinds:
                 grid.operator(PDSTAGE_OT_spawn_example.bl_idname, text=names[k], icon=icons[k]).kind = k
+        from . import pastes
+        pastes.draw(col, context)
         parts = broken_parts(s)
         shown = any(not _hidden(o) for o in parts)
         col.operator(PDSTAGE_OT_toggle_broken_parts.bl_idname,
@@ -732,35 +837,58 @@ class PDSTAGE_PT_sidebar(bpy.types.Panel):
         col.prop(s, 'pd_game_original', text='Replaces')
         col.operator('export_scene.phantom_dust_stage', text='Export...', icon='EXPORT')
         col.operator(PDSTAGE_OT_restore.bl_idname, icon='LOOP_BACK')
-        n = {r: len(exporter.collections_with_role(s, r)) for r in ('VISUALS', 'COLLIDERS', 'SHADOWS', 'SPAWNS', 'OBJECTS',
-                                                                    'EFFECTS')}
         box = lay.box()
-        box.label(text='Collections in this scene:')
-        for r, label in (('VISUALS', 'Visuals'), ('COLLIDERS', 'Colliders'), ('SHADOWS', 'Shadow Casters'),
-                         ('SPAWNS', 'Spawn Points'), ('OBJECTS', 'Objects'), ('EFFECTS', 'Effects')):
-            box.label(text='%s: %s' % (label, n[r] or 'none (game original kept)' if r in ('VISUALS', 'COLLIDERS', 'SPAWNS') else n[r]),
-                      icon='CHECKMARK' if n[r] else 'DOT')
         tris = _triangle_count(stage_meshes(s))
-        box.label(text='Stage triangles: {:,} / {:,}'.format(tris, TRI_GUIDE),
+        box.label(text='Visual triangles: {:,} / ~{:,}'.format(tris, TRI_GUIDE),
                   icon='ERROR' if tris > TRI_GUIDE else 'MESH_DATA')
         if tris > TRI_GUIDE:
             box.label(text='Above 500k the game may flicker', icon='BLANK1')
             box.label(text='and lose its shadows', icon='BLANK1')
         cols = collider_meshes(s)
         ctris = _triangle_count(cols)
-        box.label(text='Collision triangles: {:,} / {:,}'.format(ctris, exporter.COLLISION_GUIDE),
+        box.label(text='Collision triangles: {:,} / ~{:,}'.format(ctris, exporter.COLLISION_GUIDE),
                   icon='ERROR' if ctris > exporter.COLLISION_GUIDE else 'MOD_PHYSICS')
         box.label(text='Collision meshes: %d' % len(cols), icon='BLANK1')
         if ctris > exporter.COLLISION_GUIDE:
             box.label(text='Too much collision can crash the', icon='BLANK1')
             box.label(text='game on load: use simpler colliders', icon='BLANK1')
         placed, breakable = object_counts(s)
-        box.label(text='Destructibles: {:,} / {:,}'.format(breakable, DESTRUCTIBLE_GUIDE),
-                  icon='ERROR' if breakable > DESTRUCTIBLE_GUIDE else 'MOD_EXPLODE')
-        box.label(text='Placed objects: {:,} / {:,}'.format(placed, PLACEMENT_GUIDE),
-                  icon='ERROR' if placed > PLACEMENT_GUIDE else 'BLANK1')
-        if breakable > DESTRUCTIBLE_GUIDE or placed > PLACEMENT_GUIDE:
-            box.label(text='More than any game map: untested', icon='BLANK1')
+        lim = map_limits(s)
+        if lim['grid'] is not None:
+            over = lim['grid'] > LIMITS['grid']
+            box.label(text='Debris grid: {:,} / {:,} cells'.format(lim['grid'], LIMITS['grid']),
+                      icon='ERROR' if over and breakable else ('INFO' if over else 'MOD_PHYSICS'))
+            if over and breakable:
+                box.label(text='Too big for breakables: breaking one', icon='BLANK1')
+                box.label(text='may crash. Shrink the collision area', icon='BLANK1')
+            elif over:
+                box.label(text='Fine without breakables (exported as', icon='BLANK1')
+                box.label(text='collider only); keep the area smaller', icon='BLANK1')
+            box.label(text='Collision centred: %s (%.0f units off)' % ('yes' if lim['centred'] else 'NO', lim['offset']),
+                      icon='CHECKMARK' if lim['centred'] else 'ERROR')
+            if not lim['centred']:
+                box.label(text='Collision far from the middle drops out', icon='BLANK1')
+                box.label(text='(fighters fall through): centre the map', icon='BLANK1')
+        box.label(text='Destructibles: {:,}'.format(breakable), icon='MOD_EXPLODE')
+        box.label(text='Placed objects: {:,} / {:,}'.format(placed, LIMITS['placements']),
+                  icon='ERROR' if placed > LIMITS['placements'] else 'BLANK1')
+        if lim['md00'] is not None:
+            box.label(text='Stage models (MD00): {:,} / {:,}'.format(lim['md00'], LIMITS['md00']),
+                      icon='ERROR' if lim['md00'] > LIMITS['md00'] else 'BLANK1')
+            if lim['md00'] > LIMITS['md00']:
+                box.label(text='More hangs the game on load', icon='BLANK1')
+        if lim['spawns']:
+            box.label(text='Spawns in a layout: {} / {}'.format(lim['spawns'], LIMITS['spawns']),
+                      icon='INFO' if lim['spawns'] > LIMITS['spawns'] else 'BLANK1')
+            if lim['spawns'] > LIMITS['spawns']:
+                box.label(text='Only the first 4 are ever used', icon='BLANK1')
+        for key, label, approx in (('materials', 'Materials', ''), ('textures', 'Textures', ''), ('draws', 'Draws', '~')):
+            n, cap = lim[key], LIMITS[key]
+            box.label(text='{}: {:,} / {}{:,}'.format(label, n, approx, cap), icon='ERROR' if n > cap else 'BLANK1')
+        alr = s.get('pd_last_alr_size')
+        if alr:
+            box.label(text='Model file (last export): %.1f / %.1f MB' % (alr / 1e6, LIMITS['alr'] / 1e6),
+                      icon='ERROR' if alr > LIMITS['alr'] else 'FILE')
         from . import navmesh
         from ._lib import cad
         nc = navmesh.counts(s)

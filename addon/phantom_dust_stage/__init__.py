@@ -14,7 +14,7 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, St
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
 from . import convert as cv
-from . import characters_ui, exporter, guides, importer, lightbake, navmesh, pd_material, release, realtime, restricted, scene_tools, sky, surfaces
+from . import characters_ui, exporter, guides, importer, lightbake, navmesh, pastes, pd_material, release, realtime, restricted, scene_tools, sky, surfaces
 from ._lib import effects_build, objects_build
 from .objects_import import part_kind
 
@@ -243,9 +243,46 @@ class PDSTAGE_OT_export(bpy.types.Operator, ExportHelper):
             return {'CANCELLED'}
         context.scene.pd_game_original = self.game_original
         context.scene.pd_scale = self.scale
+        if vmsg and os.path.isfile(out_alr):
+            context.scene['pd_last_alr_size'] = os.path.getsize(out_alr)     # the sidebar's map limits show it
+        too_big = _alr_too_big(out_alr) if vmsg else None
+        if too_big:
+            self.report({'ERROR'}, too_big + ' | Exported %s: %s' % (os.path.basename(self.filepath), msg))
+            _big_red_warning(context, too_big)
+            return {'FINISHED'}
         self.report({'WARNING'} if 'WARNING:' in msg else {'INFO'},
                     'Exported %s: %s' % (os.path.basename(self.filepath), msg))
         return {'FINISHED'}
+
+
+ALR_FILE_LIMIT = 26083328     # the game's own slot for a map's .alr: past it the file shares memory with other data
+                              # (tested crashes in battle at 57.8 and 68 MB, on the load from 71.3 MB)
+
+
+def _alr_too_big(path):
+    """The warning text when the exported model file (.alr) is over 20 MiB, else None."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return None
+    if size <= ALR_FILE_LIMIT:
+        return None
+    return ('MAP FILE TOO BIG: %s is %.1f MB, the game safely handles %.1f MB (%s bytes). Past it the map shares '
+            'memory with other game data: crashes in battle or on load. Use fewer or smaller textures (Texture / '
+            'Light map budget in the export options) or fewer triangles'
+            % (os.path.basename(path), size / 1e6, ALR_FILE_LIMIT / 1e6, '{:,}'.format(ALR_FILE_LIMIT)))
+
+
+def _big_red_warning(context, text):
+    """A popup in red that stays until it is closed, on top of the red status bar message."""
+    import textwrap
+
+    def draw(menu, _context):
+        col = menu.layout.column()
+        col.alert = True
+        for line in textwrap.wrap(text, 70):
+            col.label(text=line)
+    context.window_manager.popup_menu(draw, title='Map file too big', icon='ERROR')
 
 
 class PDSTAGE_PT_collection(bpy.types.Panel):
@@ -646,6 +683,7 @@ def register():
         print('Phantom Dust Stage: scale guides not started:', e)
     navmesh.register()
     release.register()
+    pastes.register()
     try:
         scene_tools.register_handlers()
     except Exception as e:
@@ -678,6 +716,10 @@ def unregister():
         pass
     try:
         navmesh.unregister()
+    except Exception:
+        pass
+    try:
+        pastes.unregister()
     except Exception:
         pass
     try:

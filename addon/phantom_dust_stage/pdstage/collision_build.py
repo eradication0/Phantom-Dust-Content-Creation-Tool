@@ -196,6 +196,44 @@ def append_collision(dat_bytes, block):
     return bytes(b)
 
 
+# ---------------------------------------------------------------- the debris grid (chunk flags)
+
+# At load the game sorts the stage collision into a grid of 30 x 20 x 30 cells over the collision's bounds, for the
+# debris of placed objects (broken pieces, rolling parts) only: fighters, the camera and shots use the collision tree.
+# The grid is 8 bytes a cell in a 2 MiB arena: (int(X/30)+2)(int(Y/20)+2)(int(Z/30)+2) cells must stay at or under
+# 262,143, or the load crashes (C0000005 reading a small address at 0x1401d29bd; tested both sides of the limit).
+# Only chunks with flags 3 enter it. Flags 1 ("collider only") load at any size and fighters still collide, but
+# debris then has no floor, and a placed object breaking on a map whose grid could not be made may crash (the game
+# reads the missing grid unchecked at 0x1401FB046; untested).
+GRID_CELL = (30.0, 20.0, 30.0)
+GRID_CELLS_MAX = 262143
+FLAGS_DEBRIS = 0x03           # collider + debris grid (every retail chunk)
+FLAGS_COLLIDER = 0x01         # collider only
+
+
+def debris_grid_cells(dat_bytes):
+    """Cells of the game's debris grid for this .dat's stage collision (None without collision)."""
+    bounds = dat.collision_bounds(dat_bytes)
+    if bounds is None:
+        return None
+    lo, hi = bounds
+    n = 1
+    for k in range(3):
+        n *= int((hi[k] - lo[k]) / GRID_CELL[k]) + 2
+    return n
+
+
+def set_stage_chunk_flags(dat_bytes, flags):
+    """The stage collision's triangle chunks (header 0x94) with `flags`; returns (bytes, chunks changed)."""
+    b = bytearray(dat_bytes)
+    n = 0
+    for r in dat.collision(bytes(b))[0]:
+        if r.kind == dat.KIND_MESH and r.flags != flags:
+            b[r.offset + 2] = flags
+            n += 1
+    return bytes(b), n
+
+
 # ---------------------------------------------------------------- edits written into the file's own records
 
 PATCH_TOLERANCE = 2e-3        # game units: float32 rounding through Blender leaves less; an edit moves more

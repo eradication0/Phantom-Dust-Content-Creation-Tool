@@ -59,6 +59,10 @@ def register_props():
                                       description='How often light bounces off surfaces (0 = direct light only)')
     S.pd_bake_gpu = P.BoolProperty(name='Use GPU', default=True,
                                    description='Bake on the graphics card if Cycles has one set up')
+    S.pd_bake_pieces = P.BoolProperty(name='Bake broken pieces', default=True,
+                                      description='Also bake the objects\' break_, stay_ and debris_ parts, in a '
+                                                  'second pass with their own object hidden (its shadow would '
+                                                  'cover them)')
     S.pd_bake_use = P.BoolProperty(name='Export baked lighting', default=True,
                                    description='Export baked meshes with their baked texture (off: their own '
                                                'textures and vertex light, as before)')
@@ -69,7 +73,7 @@ def register_props():
     S.pd_bake_progress = P.FloatProperty(default=0.0, min=0.0, max=1.0, subtype='FACTOR')
 
 
-PROPS = ('pd_bake_max_size', 'pd_bake_samples', 'pd_bake_bounces', 'pd_bake_gpu',
+PROPS = ('pd_bake_max_size', 'pd_bake_samples', 'pd_bake_bounces', 'pd_bake_gpu', 'pd_bake_pieces',
          'pd_bake_use', 'pd_bake_show', 'pd_bake_status', 'pd_bake_progress')
 
 
@@ -132,6 +136,69 @@ def targets(scene):
         else:
             receivers.append(o)
     return receivers, casters
+
+
+def piece_targets(scene):
+    """The broken and debris parts of the objects (break_, stay_, debris_ meshes) to bake: [(part, owner)], owner = the
+    object model they belong to. Baked in a pass of their own with their owners hidden (in place they sit inside
+    the intact model, whose shadow would cover them), one per part mesh (placements share it)."""
+    from .objects_import import part_kind
+    out, seen = [], set()
+    for oc in exporter.collections_with_role(scene, 'OBJECTS'):
+        for tc in oc.children:
+            if getattr(tc, 'pd_preset', '') == 'JUMP_PAD':
+                continue
+            for o in sorted(tc.all_objects, key=lambda o: o.name):
+                if o.type != 'MESH' or part_kind(o) not in ('broken', 'debris') or not o.data.polygons:
+                    continue
+                if _see_through(o) or o.data.name in seen:
+                    continue
+                owner = o.parent
+                while owner is not None and part_kind(owner):
+                    owner = owner.parent
+                seen.add(o.data.name)
+                out.append((o, owner))
+    return out
+
+
+def _renderable(context, objs, saved):
+    """Everything that can keep these objects out of a render switched on for the bake, remembered in `saved`: a
+    parent collection off for renders (anywhere up the tree), the object's ray visibility or holdout, a collection
+    excluded from the view layer."""
+    scene = context.scene
+    objs = set(objs)
+    parents = {}
+    for c in [scene.collection] + list(scene.collection.children_recursive):
+        for ch in c.children:
+            parents[ch.name] = c
+    flags = ('visible_camera', 'visible_diffuse', 'visible_glossy', 'visible_shadow', 'visible_transmission')
+    for o in objs:
+        for c in o.users_collection:
+            while c is not None:
+                if c.hide_render and c.name not in saved['coll_hidden']:
+                    saved['coll_hidden'][c.name] = True
+                    c.hide_render = False
+                c = parents.get(c.name)
+        if o.type in ('MESH', 'LIGHT'):                     # a lamp with Diffuse rays off lights nothing
+            if o.name not in saved['rays']:
+                saved['rays'][o.name] = tuple(getattr(o, f, True) for f in flags) + (getattr(o, 'is_holdout', False),)
+            for f in flags:
+                if hasattr(o, f):
+                    setattr(o, f, True)
+            if hasattr(o, 'is_holdout'):
+                o.is_holdout = False
+
+    def include(lc):
+        hit = False
+        for ch in lc.children:
+            inner = include(ch)
+            if (inner or any(o in objs for o in ch.collection.objects)) and ch.exclude:
+                ch.exclude = False
+                saved['excluded'].append(ch.collection.name)
+            hit = hit or inner or any(o in objs for o in ch.collection.objects)
+        return hit
+
+    include(context.view_layer.layer_collection)
 
 
 def baked_light(ob):
@@ -793,11 +860,31 @@ class PDSTAGE_OT_bake_light(bpy.types.Operator):
             bpy.ops.object.mode_set(mode='OBJECT')
         if scene.pd_bake_show:
             scene.pd_bake_show = False                       # bake through the real materials
-        sizes = {o.name: light_map_size(o, scene) for o in receivers}
-        print('Phantom Dust bake: %d meshes, %.1f megapixels of light map' % (
-            len(sizes), sum(z * z for z in sizes.values()) / 1e6))
+        # the viewports in wireframe while it bakes: a shaded viewport redrawing the meshes as they are unwrapped
+        # and their materials swapped can stall or crash Blender; put back at the end
+        shading = []
+        for win in context.window_manager.windows:
+            for area in win.screen.areas:
+                if area.type == 'VIEW_3D':
+                    for space in area.spaces:
+                        if space.type == 'VIEW_3D' and space.shading.type != 'WIREFRAME':
+                            shading.append((space, space.shading.type))
+                            space.shading.type = 'WIREFRAME'
+        pieces = [(p, w) for p, w in piece_targets(scene) if p not in receivers] if scene.pd_bake_pieces else []
+        unhid = []
+        for p, _w in pieces:                                 # parts are hidden in the viewport (inside the model):
+            if p.hide_get() or p.hide_viewport:              # shown while they are unwrapped and baked
+                unhid.append((p.name, p.hide_get(), p.hide_viewport))
+                p.hide_viewport = False
+                p.hide_set(False)
+        sizes = {o.name: light_map_size(o, scene) for o in receivers + [p for p, _w in pieces]}
+        print('Phantom Dust bake: %d meshes and %d broken pieces, %.1f megapixels of light map' % (
+            len(receivers), len(pieces), sum(z * z for z in sizes.values()) / 1e6))
         _state.update(alive=time.time(), phase='uv', todo=[o.name for o in receivers], k=0, sizes=sizes, errors=[],
-                      casters=[o.name for o in casters], start=time.time())
+                      casters=[o.name for o in casters], start=time.time(),
+                      pieces=[p.name for p, _w in pieces], owners=sorted({w.name for _p, w in pieces if w is not None}),
+                      uv=[o.name for o in receivers] + [p.name for p, _w in pieces], unhid=unhid,
+                      shading=shading)
         scene.pd_bake_progress = 0.0
         scene.pd_bake_status = 'Preparing lightmap UVs...'
         wm = context.window_manager
@@ -808,7 +895,7 @@ class PDSTAGE_OT_bake_light(bpy.types.Operator):
     # -- phase 1: a lightmap UV map per mesh (one per timer tick: the unwrap needs edit mode)
     def _uv_step(self, context):
         scene = context.scene
-        todo, k = _state['todo'], _state['k']
+        todo, k = _state['uv'], _state['k']
         ob = bpy.data.objects.get(todo[k])
         if ob is not None:
             try:
@@ -841,43 +928,11 @@ class PDSTAGE_OT_bake_light(bpy.types.Operator):
         # collections, if those are switched off for renders)
         for o in scene.objects:
             o.hide_render = o not in keep
-        # what else can keep a mesh out of the render: a parent collection switched off for renders (anywhere up
-        # the tree), the object's ray visibility (Object > Visibility) or holdout. All on for the bake.
-        parents = {}
-        for c in [scene.collection] + list(scene.collection.children_recursive):
-            for ch in c.children:
-                parents[ch.name] = c
-        flags = ('visible_camera', 'visible_diffuse', 'visible_glossy', 'visible_shadow', 'visible_transmission')
+        # what else can keep a mesh out of the render (collections off for renders or excluded, ray visibility,
+        # holdout): all on for the bake
         saved['rays'] = {}
-        for o in keep:
-            for c in o.users_collection:
-                while c is not None:
-                    if c.hide_render and c.name not in saved['coll_hidden']:
-                        saved['coll_hidden'][c.name] = True
-                        c.hide_render = False
-                    c = parents.get(c.name)
-            if o.type in ('MESH', 'LIGHT'):                 # a lamp with Diffuse rays off lights nothing
-                saved['rays'][o.name] = tuple(getattr(o, f, True) for f in flags) + (getattr(o, 'is_holdout', False),)
-                for f in flags:
-                    if hasattr(o, f):
-                        setattr(o, f, True)
-                if hasattr(o, 'is_holdout'):
-                    o.is_holdout = False
-        # a collection unticked in the outliner (excluded from the view layer) is left out of renders too: include
-        # the ones holding a light or a mesh of the bake (lamps in the Lighting collection, point lights included)
         saved['excluded'] = []
-
-        def include(lc):
-            hit = False
-            for ch in lc.children:
-                inner = include(ch)
-                if (inner or any(o in keep for o in ch.collection.objects)) and ch.exclude:
-                    ch.exclude = False
-                    saved['excluded'].append(ch.collection.name)
-                hit = hit or inner or any(o in keep for o in ch.collection.objects)
-            return hit
-
-        include(context.view_layer.layer_collection)
+        _renderable(context, keep, saved)
         scene.render.engine = 'CYCLES'
         scene.cycles.samples = scene.pd_bake_samples
         scene.cycles.max_bounces = max(scene.pd_bake_bounces, 1)
@@ -969,11 +1024,32 @@ class PDSTAGE_OT_bake_light(bpy.types.Operator):
             if _job_running() or time.time() - since < SETTLE:
                 return {'RUNNING_MODAL'}
             ok = _state['result'] == 'done'
+            if not ok and _state.get('pieces_started') and not _state.get('pieces_cancelled'):
+                # the pieces' bake stopped: keep the main bake, leave the pieces as they were
+                _state['pieces_cancelled'] = True
+                for n in _state.get('pieces', []):
+                    _state.get('images', {}).pop(n, None)
+                _state.setdefault('errors', []).append('broken pieces: the bake was stopped, they are not baked')
+                ok = True
+            if ok and not _state.get('pieces_started') and _state.get('pieces'):
+                # the broken pieces next, in a bake job of their own (shown in the progress like the main bake)
+                _state['pieces_started'] = True
+                try:
+                    started = self._start_piece_bake(context)
+                except Exception as e:                       # never leave the scene in its bake state
+                    import traceback
+                    traceback.print_exc()
+                    _state.setdefault('errors', []).append('broken pieces: %s' % e)
+                    started = False
+                if started:
+                    return {'RUNNING_MODAL'}
+                _state['result'] = 'done'                   # nothing to bake (or failed): finish as it was
+                _state['result_at'] = time.time() - SETTLE
             self._finish(context, ok)
             return {'FINISHED'} if ok else {'CANCELLED'}
         if phase == 'uv':
             try:
-                if _state['k'] < len(_state['todo']):
+                if _state['k'] < len(_state['uv']):
                     self._uv_step(context)
                 elif not self._start_bake(context):
                     _state['result'] = 'cancel'
@@ -996,7 +1072,8 @@ class PDSTAGE_OT_bake_light(bpy.types.Operator):
                 if 0 < done < total:
                     left = ', about %s left' % _clock(took / done * (total - done))
                 _state['shown'] = '%s%s' % (_clock(took), left)
-            _state['status'] = 'Baking %d / %d  -  %s' % (done, total, _state['shown'])
+            _state['status'] = 'Baking %s%d / %d  -  %s' % (
+                _state['label'] + ' ' if _state.get('label') else '', done, total, _state['shown'])
         for area in context.screen.areas if context.screen else ():
             area.tag_redraw()
         return {'RUNNING_MODAL'}
@@ -1010,6 +1087,56 @@ class PDSTAGE_OT_bake_light(bpy.types.Operator):
                     return bpy.data.materials.get(mat) if mat else None
                 return ob.data.materials[i] if i < len(ob.data.materials) else None
         return ob.material_slots[i].material
+
+    def _start_piece_bake(self, context):
+        """The objects' broken and debris parts (piece_targets) in a bake of their own, their owners hidden so the
+        intact model's shadow doesn't land on them; the rest of the scene stays as the main bake had it. Started
+        like the main bake (a bake job the modal follows, its progress in the panel); False when there's nothing
+        to bake."""
+        scene = context.scene
+        saved = _state['saved']
+        failed = {e.split(':')[0] for e in _state.get('errors', [])}
+        pieces = [bpy.data.objects[n] for n in _state.get('pieces', []) if n in bpy.data.objects and n not in failed
+                  and bpy.data.objects[n].data.uv_layers.get(UV_NAME) is not None]
+        if not pieces:
+            return False
+        owners = [bpy.data.objects[n] for n in _state.get('owners', []) if n in bpy.data.objects]
+        for o in owners:
+            o.hide_render = True
+        for p in pieces:
+            p.hide_render = False
+        _renderable(context, pieces, saved)
+        images = _state.setdefault('images', {})
+        for p in pieces:
+            img = _image_for(p, _state['sizes'].get(p.name, light_map_size(p, scene)), LIGHT_PREFIX)
+            images[p.name] = img.name
+            for i, slot in enumerate(p.material_slots):
+                tmp = _stand_in(p, slot.material, i)
+                _target(tmp, img)
+                _swap(saved, p, i, slot, tmp)
+        view_layer = context.view_layer
+        for o in view_layer.objects:
+            o.select_set(False)
+        for p in pieces:
+            p.select_set(True)
+        view_layer.objects.active = pieces[0]
+        print('Phantom Dust bake: %d broken pieces, their %d objects hidden' % (len(pieces), len(owners)))
+        _state['clean'] = [images[p.name] for p in pieces if not bpy.data.images[images[p.name]].is_dirty]
+        _state['n'] = len(pieces)
+        _state['label'] = 'broken pieces'
+        _state['bake_start'] = time.time()
+        _state.pop('shown', None)
+        _state['phase'] = 'bake'
+        _state['result'] = None
+        _state.pop('result_at', None)
+        scene.pd_bake_status = 'Baking %d broken pieces (their objects hidden)...' % len(pieces)
+        with bpy.context.temp_override(**_override(pieces[0], pieces)):
+            res = bpy.ops.object.bake('INVOKE_DEFAULT', type='DIFFUSE', pass_filter={'DIRECT', 'INDIRECT'},
+                                      target='IMAGE_TEXTURES', margin=MARGIN, use_clear=True, uv_layer=UV_NAME)
+        if 'CANCELLED' in res:
+            _state.setdefault('errors', []).append('broken pieces: the bake did not start')
+            return False
+        return True
 
     def _glow_pass(self, context):
         """Glowing materials (Emission Map): their glow baked onto the light map UVs (PDEmit_ images, a quick
@@ -1115,6 +1242,16 @@ class PDSTAGE_OT_bake_light(bpy.types.Operator):
                 context.view_layer.objects.active = bpy.data.objects[s['active']]
             pd_material.set_preview(True)                     # the preview follows the scene again
             pd_material.sync_preview(force=True)
+        for space, kind in _state.get('shading', []):       # the viewports' shading as it was
+            try:
+                space.shading.type = kind
+            except (ReferenceError, AttributeError, TypeError):
+                pass
+        for name, hid, hid_vp in _state.get('unhid', []):    # the broken pieces hidden again in the viewport
+            o = bpy.data.objects.get(name)
+            if o is not None:
+                o.hide_viewport = hid_vp
+                o.hide_set(hid)
         n = 0
         folder = bake_folder(context) if ok else None
         black = []
@@ -1311,6 +1448,7 @@ def draw(layout, context):
     sub.prop(s, 'pd_bake_max_size')
     sub.prop(s, 'pd_bake_samples')
     sub.prop(s, 'pd_bake_bounces')
+    sub.prop(s, 'pd_bake_pieces')
     sub.prop(s, 'pd_bake_gpu')
     baked = sum(1 for o in s.objects if o.type == 'MESH' and baked_light(o) is not None)
     if baked:

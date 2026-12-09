@@ -158,8 +158,17 @@ def _part(name, me, kind, parent, coll, hidden):
     return ob
 
 
-def import_objects(context, b_dat, b_alr, parent, scale, stage, variant=0):
+def import_objects(context, b_dat, b_alr, parent, scale, stage, variant=0, paste=None):
+    """paste: {'name': object name, 'at': location, 'root': the Objects collection, 'title': collection name} -
+    only that object (its first placement), at 'at' unturned, in a new collection under 'root'. Returns the new
+    object (None if the map has no object of that name) instead of the report."""
     names, table, places = objects_build.read_objects(b_dat)
+    if paste is not None:
+        want = paste['name'].strip('_').lower()
+        oid = next((i for i, n in enumerate(names) if n.strip('_').lower() == want), None)
+        places = [p for p in places if p['object'] == oid][:1] if oid is not None else []
+        if not places:
+            return None
     if not places:
         return 'no objects'
     slots = sorted({p['slot'] for p in places})
@@ -174,15 +183,19 @@ def import_objects(context, b_dat, b_alr, parent, scale, stage, variant=0):
     h = alr.header(b_alr)
     texs = alr.textures(b_alr)
 
-    root = bpy.data.collections.new('Objects')
-    parent.children.link(root)
-    root.pd_role = 'OBJECTS'
+    if paste is not None:
+        root = paste['root']
+    else:
+        root = bpy.data.collections.new('Objects')
+        parent.children.link(root)
+        root.pd_role = 'OBJECTS'
 
     by_object = {}
     for p in places:
         by_object.setdefault(p['object'], []).append(p)
 
     groups, report_parts, looks = {}, Counter(), {}
+    first = None
     with tempfile.TemporaryDirectory() as tmp:
         cache = {}
         image_of = lambda t: vis._image(b_alr, texs[t], cache, tmp)
@@ -215,8 +228,11 @@ def import_objects(context, b_dat, b_alr, parent, scale, stage, variant=0):
                 key = key + (seen_parts.index(parts_of),)
             fresh = key not in groups
             if fresh:
-                tc = bpy.data.collections.new(_title(preset, cat, typ) + (' dmg:%d' % damage if damage else ''))
+                tc = bpy.data.collections.new(paste['title'] if paste is not None else
+                                              _title(preset, cat, typ) + (' dmg:%d' % damage if damage else ''))
                 root.children.link(tc)
+                if paste is not None:
+                    tc['pd_paste_item'] = paste['name']
                 tc.pd_preset = preset
                 tc.pd_category, tc.pd_type = cat, typ
                 tc.pd_hits, tc.pd_damage, tc.pd_debris_stays = hits, damage, stays
@@ -241,8 +257,11 @@ def import_objects(context, b_dat, b_alr, parent, scale, stage, variant=0):
                 if no_model:
                     ob['pd_no_model'] = True
                     ob.display_type = 'WIRE'
-                ob.location = cv.to_blender(p['pos'], scale)
-                ob.rotation_euler = Matrix(cv.rot_to_blender(p['rot'])).to_euler('XYZ')   # full rotation
+                if paste is not None:                     # at the 3D cursor, as modelled (unturned)
+                    ob.location = paste['at']
+                else:
+                    ob.location = cv.to_blender(p['pos'], scale)
+                    ob.rotation_euler = Matrix(cv.rot_to_blender(p['rot'])).to_euler('XYZ')   # full rotation
                 if preset != 'JUMP_PAD' and any(p['extra']):
                     ob['pd_extra'] = list(p['extra'])
                 if (p['category'], p['type']) != (cat, typ):
@@ -254,7 +273,7 @@ def import_objects(context, b_dat, b_alr, parent, scale, stage, variant=0):
                     # one pad model, several powers (Sein: 200 and 250): this pad keeps its own
                     ob['pd_jump_power'] = int(p['extra'][0])
                 from . import roundtrip
-                if roundtrip.ENABLED:                     # fallback only: its entry in the .dat
+                if roundtrip.ENABLED and paste is None:   # fallback only: its entry in the .dat
                     ob['pd_placement'] = p['offset']
                 if not col and not no_model:
                     ob['pd_no_collider'] = True                  # the game's object has no collision
@@ -267,7 +286,8 @@ def import_objects(context, b_dat, b_alr, parent, scale, stage, variant=0):
                     ob['pd_object_sounds'] = list(snd_row)
                 # the placement lists it is in (0 the default, 1 + variant): also when the map has one list only,
                 # which need not be list 0 (st24 has list 3 alone: its objects show in variant 2 only)
-                ob['pd_layouts'] = sorted(set(p['slots']))
+                if paste is None:                         # pasted: the default list
+                    ob['pd_layouts'] = sorted(set(p['slots']))
                 ob.hide_render = True
                 tc.objects.link(ob)
                 first = first or ob
@@ -362,6 +382,10 @@ def import_objects(context, b_dat, b_alr, parent, scale, stage, variant=0):
                     if dm is not None:
                         _part(dm.name, dm, 'debris', first, tc, True)
                         report_parts['debris shadow volumes'] += 1
+    if paste is not None:
+        if first is not None:
+            first['pd_paste_item'] = paste['name']
+        return first
     text = '%d objects (%d types in %d collections' % (len(places), len(by_object), len(groups))
     text += ''.join(', %d %s' % (n, k) for k, n in sorted(report_parts.items())) + ')'
     if len(slots) > 1:

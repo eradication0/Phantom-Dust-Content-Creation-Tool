@@ -1608,9 +1608,40 @@ def export_scene(context, base_path, out_path, scale, remove_objects=False, obje
         b = bytearray(data)
         if removed:
             report.append('%d bytes of replaced game sections left out' % removed)
+    b = bytearray(debris_grid(bytes(b), report))
     with open(out_path, 'wb') as f:
         f.write(b)
     return '; '.join(report)
+
+
+def debris_grid(b, report):
+    """The stage collision enters the game's debris grid (chunk flags 3) only when a placed object breaks into
+    pieces or debris; otherwise it is collider only (flags 1), which loads at any map size. A map with breakables
+    whose grid is over the game's limit (a load crash) is written collider only too, with a warning: breaking an
+    object there may crash (collision_build.GRID_CELLS_MAX)."""
+    from ._lib import objects_build
+    cells = collision_build.debris_grid_cells(b)
+    if cells is None:
+        return b
+    breakables = objects_build.breakable_placements(b)
+    if breakables and cells <= collision_build.GRID_CELLS_MAX:
+        b, n = collision_build.set_stage_chunk_flags(b, collision_build.FLAGS_DEBRIS)
+        if n:
+            report.append('debris grid: %d breakable objects, %d collision chunks enter the grid (%d of %d cells)'
+                          % (breakables, n, cells, collision_build.GRID_CELLS_MAX))
+        return b
+    b, n = collision_build.set_stage_chunk_flags(b, collision_build.FLAGS_COLLIDER)
+    if not breakables:
+        if n:
+            report.append('no breakable objects: collision written collider only (no debris grid)')
+        return b
+    msg = ('the collision area needs %d debris grid cells, the game has room for %d (the load would crash): '
+           'collision written collider only, so the map loads, but broken pieces have no floor and breaking one of '
+           'the %d breakable objects may crash the game. Make the collision area smaller (height counts too) or '
+           'remove the breakables' % (cells, collision_build.GRID_CELLS_MAX, breakables))
+    print('Phantom Dust export warning:', msg)
+    report.append('WARNING: ' + msg)
+    return b
 
 
 def _byte_colour(c):

@@ -28,7 +28,7 @@ from mathutils import Vector
 
 GROUP = 'PD Stage Shader'
 SPHERE_GROUP = 'PD Sphere Map'
-GROUP_VERSION = 16
+GROUP_VERSION = 17
 LIGHT_LAYER = 'PD_Light'
 SHINE_LAYER = 'PD_Shine'
 MAPS = ('Diffuse', 'Normal Map', 'Reflection Map', 'Emission Map')
@@ -184,8 +184,9 @@ def _contents(ng):
     glow_col = mix(gi.outputs['Emission Map'], gi.outputs['Emission Color'], 'MULTIPLY', loc=(-1800, -300))
     sun_dir = node('ShaderNodeCombineXYZ', (-1600, -700), SUN_DIR)
     sun_dir.inputs[0].default_value, sun_dir.inputs[1].default_value, sun_dir.inputs[2].default_value = 0.3, -0.4, 0.87
-    view_dir = node('ShaderNodeCombineXYZ', (-1600, -850), VIEW_DIR)
-    view_dir.inputs[2].default_value = 1.0
+    # towards the viewer, per pixel on the GPU (version 17; was a value the add-on wrote into the group as the view
+    # turned, which updated every material on each step and made looking around a baked scene lag)
+    view_dir = node('ShaderNodeNewGeometry', (-1600, -850), VIEW_DIR)
     sun_col = node('ShaderNodeRGB', (-1600, -1000), SUN_COL)
     sun_col.outputs[0].default_value = (0.706, 0.686, 0.608, 1.0)
     amb_col = node('ShaderNodeRGB', (-1600, -1200), AMB_COL)
@@ -238,10 +239,10 @@ def _contents(ng):
     light = vmath('ADD', sun_term, amb_col.outputs[0], loc=(-550, -950))                # sun * N.L + ambient
     lit = mix(mix(g_tex, g_bake, 'MULTIPLY', loc=(-900, -1600)), light, 'MULTIPLY', loc=(-400, -1500), clamp=True)
     # shine: (N.H)^power with H fixed per frame, times (1 - N.V), shine mask and specular colour
-    half = vmath('NORMALIZE', vmath('ADD', sun_dir.outputs[0], view_dir.outputs[0], loc=(-1300, -2300)), loc=(-1150, -2300))
+    half = vmath('NORMALIZE', vmath('ADD', sun_dir.outputs[0], view_dir.outputs['Incoming'], loc=(-1300, -2300)), loc=(-1150, -2300))
     ndh = math_('MAXIMUM', vmath('DOT_PRODUCT', n, half, loc=(-1000, -2300), out=1), 0.0, loc=(-850, -2300))
     pw = math_('POWER', ndh, power, loc=(-700, -2300))
-    ndv = math_('MAXIMUM', vmath('DOT_PRODUCT', n, view_dir.outputs[0], loc=(-1000, -2450), out=1), 0.0, loc=(-850, -2450))
+    ndv = math_('MAXIMUM', vmath('DOT_PRODUCT', n, view_dir.outputs['Incoming'], loc=(-1000, -2450), out=1), 0.0, loc=(-850, -2450))
     view_term = math_('SUBTRACT', 1.0, ndv, loc=(-700, -2450), clamp=True)
     shine = math_('MULTIPLY', math_('MULTIPLY', pw, view_term, loc=(-550, -2350)), gi.outputs['Shine Mask'], loc=(-400, -2350))
     shine = math_('MULTIPLY', shine, scroll_off, loc=(-330, -2350))
@@ -454,17 +455,15 @@ def sync_preview(force=False):
     if ng is None or scene is None or SUN_DIR not in ng.nodes:
         return
     sd = _sun_dir(scene).normalized()
-    vd = _view_dir(scene).normalized()
     cols = (tuple(getattr(scene, 'pd_stage_light', (0.706, 0.686, 0.608))),
             tuple(getattr(scene, 'pd_stage_ambient', (0.424, 0.392, 0.373))))
     on = 0.0 if _bake_hold else (1.0 if getattr(scene, 'pd_game_preview', True) else 0.0)
-    state = (tuple(round(x, 4) for x in sd), tuple(round(x, 3) for x in vd), cols, on)
+    state = (tuple(round(x, 4) for x in sd), cols, on)
     if not force and _last.get(ng.name) == state:
         return
     _last[ng.name] = state
-    for name, v in ((SUN_DIR, sd), (VIEW_DIR, vd)):
-        for k in range(3):
-            ng.nodes[name].inputs[k].default_value = v[k]
+    for k in range(3):
+        ng.nodes[SUN_DIR].inputs[k].default_value = sd[k]
     # the colour properties are display (gamma) values: the game look works in gamma space, so store them as is
     ng.nodes[SUN_COL].outputs[0].default_value = (*cols[0], 1.0)
     ng.nodes[AMB_COL].outputs[0].default_value = (*cols[1], 1.0)
@@ -1111,8 +1110,13 @@ def _active_material(context):
 
 
 def _sync_view_copies():
-    """Show Baked Lighting copies follow their original's settings (the panel edits the original)."""
-    for c in bpy.data.materials:
+    """Show Baked Lighting copies follow their original's settings (the panel edits the original). Only the copies
+    of the active object's materials, the ones the panel can be editing: going through every material five times a
+    second made a baked scene lag."""
+    ob = getattr(bpy.context, 'active_object', None)
+    if ob is None or ob.type != 'MESH':
+        return
+    for c in {sl.material for sl in ob.material_slots if sl.material is not None}:
         src = c.get('pd_view_of')
         if not src:
             continue

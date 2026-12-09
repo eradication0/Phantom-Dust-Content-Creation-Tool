@@ -94,10 +94,12 @@ NEEDS_ANIMATION = {(2, 6), (2, 26), (2, 60), (2, 61)}
 # every map that has pads (st05 / st06 / st07 / st08): class 11 (a sound, 79: the pad's hum) and class 7 (the purple
 # "jump point" particles), both at the pad's own origin.
 JUMP_PAD_EFFECTS = bytes.fromhex(
-    '454630300200b8000b00ff000000000000000000000000000000000000000000000000000000803f0000803f0000803f010000010000'
-    '0000000000000000000000009e42000000000000000000000000000000000000000000000000000000000000000000000700ff000000'
-    '000000000000000000000000000000000000000000000000803f0000803f0000803f00000000000000000000000000000000000000000000'
-    '000000000000000000000000000000000000000000000000000000000000')
+    '454630300200b8000b00ff000000000000000000000000000000000000000000000000000000803f0000803f0000803f0100000100000000'
+    '000000000000000000009e4200000000000000000000000000000000000000000000000000000000000000000700ff000000000000000000'
+    '000000000000000000000000000000000000803f0000803f0000803f00000000000000000000000000000000000000000000000000000000'
+    '000000000000000000000000000000000000000000000000')
+assert len(JUMP_PAD_EFFECTS) == 8 + 2 * 0x5C   # EF00 header + 2 entries (the hex had 2 bytes too many in its
+# second entry until 1.6.1: the particles' kind byte landed at +2, so pads hummed but showed no particles)
 
 
 # Keyframed moving objects: the placement's own animation (location, rotation) is the object's animation. Phantom
@@ -385,3 +387,15 @@ def read_objects(b):
             places.append(dict(slot=slot, object=oid, category=cat, type=typ, extra=(e6, e7),
                                pos=tuple(rest[:3]), rot=tuple(rest[3:]), offset=off + i * 0x24))
     return names, table, places
+
+
+def breakable_placements(b):
+    """Placements whose object breaks into pieces or debris (a broken or debris model in its definition): the only
+    things that use the game's debris grid (collision_build.GRID_CELLS_MAX)."""
+    _names, table, places = read_objects(b)
+    n = 0
+    for p in places:
+        oid = p['object'] & 0xFFFF
+        if 0 <= oid < len(table) and (table[oid][1] != NONE or table[oid][2] != NONE):
+            n += 1
+    return n

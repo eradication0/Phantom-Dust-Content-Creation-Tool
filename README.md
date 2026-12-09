@@ -26,6 +26,26 @@ files (`stNN.dat` and `stNN.alr`) and can install them for you.
 
 Skill animations/projectiles are planned later.
 
+## What's new in 1.7.0
+
+- **Game Destructibles** (Add at 3D cursor): a dropdown of all 209 breakable objects from the game's own maps,
+  grouped by map. **Paste** puts the chosen one at the 3D cursor with its model, colliders, broken pieces, debris,
+  behaviour and sounds, in a collection of its own under Objects; pasting it again adds another copy to that
+  collection.
+- **Map limits** at the bottom of the Map section: visual and collision triangles, the debris grid, placed objects,
+  stage models, spawns, materials, textures, draws and the last export's model file size, against the game's limits.
+- **Model file too big**: a big red warning when the exported .alr is over the game's safe size (about 26 MB).
+- **Debris grid**: large maps no longer crash on load. The breakable-object grid is only used when the map has
+  breakable objects and fits the game's grid; otherwise collision is written without it (with a warning when
+  breakables lose their debris collision).
+- **Bake broken pieces** (checkbox, on by default): break_, stay_ and debris_ parts are baked in a second pass with
+  their own object hidden, inside the same progress bar. The viewports switch to wireframe while baking (no more
+  stalls after the UV step) and come back afterwards.
+- **Wireframes come back**: an object that stops being a collider or shadow caster (moved to Visuals, renamed)
+  is drawn solid again.
+- Smoother viewport with Game Preview on (no more per-frame updates of the view direction).
+- Jump pads show their purple particles again.
+
 ## What's new in 1.6.0
 
 - **Moving objects**: two new object types, **Always Animate** (moves all the time) and **Break to Animate** (stands
