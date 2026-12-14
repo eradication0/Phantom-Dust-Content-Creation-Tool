@@ -435,6 +435,33 @@ def _lit_copy(ob, i, m, light):
     return c
 
 
+def _lit_plain(ob, i, m, light):
+    """For a slot without a PD material (Principled BSDF, an empty slot ...): a temporary PD material showing the
+    slot's texture (or colour) times this object's light map, as the export writes it (texture + light map, lbts).
+    Before 1.7.1 these slots showed the light map alone: the texture seemed gone after a bake."""
+    name = '%s%s_%d' % (VIEW_PREFIX, ob.name, i)
+    old = bpy.data.materials.get(name)
+    if old is not None:
+        bpy.data.materials.remove(old)
+    c = pd_material.setup(bpy.data.materials.new(name), diffuse=_texture_of(m), light_layer=None)
+    if m is not None:
+        c['pd_view_of'] = m.name
+    g = pd_material.group_node(c)
+    if _texture_of(m) is None:
+        g.inputs['Diffuse'].default_value = _colour_of(m)
+    nt = c.node_tree
+    tex = nt.nodes.new('ShaderNodeTexImage')
+    tex.image = light
+    tex.location = (g.location.x - 400, g.location.y - 700)
+    uv = nt.nodes.new('ShaderNodeUVMap')
+    uv.uv_map = UV_NAME
+    uv.location = (tex.location.x - 250, tex.location.y)
+    nt.links.new(uv.outputs['UV'], tex.inputs['Vector'])
+    nt.links.new(tex.outputs['Color'], g.inputs['Light Map'])
+    g.inputs['Light Map Amount'].default_value = 1.0
+    return c
+
+
 # ---------------------------------------------------------------- normal maps and shine with baked light
 
 SHADE_LAYER = 'PD_BakeShade'
@@ -662,6 +689,8 @@ def show_baked(scene, on):
                 if light is not None and pd_material.group_node(m) is not None and \
                         'Light Map' in pd_material.group_node(m).inputs:
                     view = _lit_copy(ob, i, m, light)
+                elif light is not None:
+                    view = _lit_plain(ob, i, m, light)
                 elif img is not None:
                     view = _view_material(img)
                 else:

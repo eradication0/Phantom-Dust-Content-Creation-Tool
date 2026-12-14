@@ -5,14 +5,14 @@ on every orb point. They are viewport overlays (a draw handler), not objects: no
 The player model is read in its bind pose, which is a T-pose (about 18.9 units tall, arms out to +-9.6), feet at
 the spawn point, facing the spawn empty's +Y. The capsule is st00 root 4 (textures e3o_aura03, e1n_ecp02f,
 e1n_ecry06; the game loads it with Map\\st00 for every stage): a sphere of radius 4.5 units with two camera-facing
-glow rings. The game colours the sphere with lighting constants set in code, so the colour here is a setting.
+glow rings. The game colours the sphere with lighting constants set in code; here it is a fixed grey (#A09A9E).
 Both are read from the game data folder (add-on preferences); without it simple stand-ins are drawn.
 """
 
 import math
 
 import bpy
-from bpy.props import BoolProperty, FloatVectorProperty
+from bpy.props import BoolProperty
 from mathutils import Matrix
 
 PLAYER_FOLDER = 'pc00a'          # charaset record 0: model folder pc00a, name "player" (Edgar)
@@ -22,6 +22,8 @@ DUMMY_COLOUR = (0.45, 0.8, 1.0, 0.85)
 HIT_COLOUR = (0.45, 0.8, 1.0, 0.25)
 JUMP_COLOUR = (1.0, 0.45, 1.0, 0.9)        # jump pads: the launch height
 JUMP_DUMMY_COLOUR = (1.0, 0.45, 1.0, 0.35)
+# the capsules' glow: #A09A9E, as Blender's colour picker shows it (sRGB), in the scene-linear values it stores
+CAPSULE_COLOUR = tuple(((c / 255 + 0.055) / 1.055) ** 2.4 for c in (0xA0, 0x9A, 0x9E))
 # Jump pad apex in game units per unit of strength (the placement byte): 100 / 200 / 50 measured 97.6 / 196.5 / 48.3
 # (Tinkerer_Red, PHANTOM_DUST_FORMATS_SUMMARY: take-off speed sqrt(20 x strength x 0.1 x 0.12))
 JUMP_APEX = 0.98
@@ -376,7 +378,7 @@ def _draw_jumps(ctx, pads, unit):
 def _draw_capsules(ctx, scene, orbs, unit):
     import gpu
     parts = _capsule_batches()
-    tint = tuple(scene.pd_capsule_colour)
+    tint = CAPSULE_COLOUR
     if not parts:                                    # stand-in: a wire sphere of the capsule's radius
         from gpu_extras.batch import batch_for_shader
         shader, poly = _line_shader()
@@ -426,7 +428,6 @@ def draw_settings(layout, context):
     sub = row.row(align=True)
     sub.active = s.pd_show_guides
     sub.prop(s, 'pd_show_hitbox', text='', icon='MESH_CYLINDER', toggle=True)
-    sub.prop(s, 'pd_capsule_colour', text='')
     sub.prop(s, 'pd_show_jump', text='', icon='TRIA_UP_BAR', toggle=True)
     if s.pd_show_guides and not _game_folder():
         layout.label(text='Set the game data folder for the real models', icon='INFO')
@@ -448,9 +449,6 @@ def register():
     bpy.types.Scene.pd_show_hitbox = BoolProperty(
         name='Hit Capsule', default=False, update=_redraw,
         description='Also draw the fighter\'s hit capsule (radius 5, 18 tall) around the dummies')
-    bpy.types.Scene.pd_capsule_colour = FloatVectorProperty(
-        name='Capsule Colour', subtype='COLOR', size=3, min=0.0, soft_max=1.0, default=(1.0, 0.85, 0.35),
-        update=_redraw, description='Glow colour of the drawn capsules (the game sets it in code)')
     bpy.types.Scene.pd_show_jump = BoolProperty(
         name='Jump Heights', default=True, update=_redraw,
         description='Draw how high each jump pad launches a player: a line up to the apex (ticks every 10 %), the '
@@ -470,7 +468,7 @@ def unregister():
     _cache.clear()
     if _clear_gpu in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_clear_gpu)
-    for k in ('pd_show_guides', 'pd_show_hitbox', 'pd_capsule_colour', 'pd_show_jump'):
+    for k in ('pd_show_guides', 'pd_show_hitbox', 'pd_show_jump'):
         if hasattr(bpy.types.Scene, k):
             try:
                 delattr(bpy.types.Scene, k)
